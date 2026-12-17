@@ -37,6 +37,8 @@ _LANGS = {
 }
 
 Mode = Literal["direct", "remux", "transcode"]
+# Longer than a B-frame reordering delay, shorter than any sane keyframe interval.
+SEEK_MARGIN = 0.2
 
 
 @dataclass
@@ -411,6 +413,13 @@ def ffmpeg_stream_cmd(
             cmd += ["-hwaccel", "vaapi", "-hwaccel_device", "va",
                     "-hwaccel_output_format", "vaapi"]
     if start > 0:
+        if mode == "remux":
+            # Seeking goes by DTS, which B-frames put before the keyframe's PTS: asked for the
+            # keyframe itself, ffmpeg copies video from the one before it but trims the audio
+            # to the exact time. The receiver loses the sound over that gap and ends the film
+            # once the video it queued meanwhile fills its memory.
+            cmd += ["-noaccurate_seek"]
+            start += SEEK_MARGIN
         cmd += ["-ss", f"{start:.3f}"]
     cmd += ["-i", str(item.path), "-map", "0:V:0"]
 

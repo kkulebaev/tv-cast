@@ -69,12 +69,17 @@ def vf(cmd: list[str]) -> str:
 def test_remux_copies_video_and_converts_audio(no_vaapi):
     cmd = media.ffmpeg_stream_cmd(
         item(), probe(audio=[Track(3, "dts", channels=6, default=True)]), "remux", None, 12.5)
-    assert cmd[cmd.index("-ss") + 1] == "12.500"
+    assert cmd[cmd.index("-ss") + 1] == "12.700"
+    assert cmd.index("-noaccurate_seek") < cmd.index("-i")
     assert ["-c:v", "copy"] == cmd[cmd.index("-c:v"):cmd.index("-c:v") + 2]
     assert "0:3" in cmd
     assert cmd[cmd.index("-c:a") + 1] == "aac"
 
 
+def test_transcode_seeks_to_the_exact_time(no_vaapi):
+    cmd = media.ffmpeg_stream_cmd(item(), probe(), "transcode", None, 12.5)
+    assert cmd[cmd.index("-ss") + 1] == "12.500"
+    assert "-noaccurate_seek" not in cmd
 def test_remux_tags_hevc_as_hvc1(no_vaapi):
     cmd = media.ffmpeg_stream_cmd(item(), probe(video_codec="hevc"), "remux", None, 0)
     assert "hvc1" in cmd
