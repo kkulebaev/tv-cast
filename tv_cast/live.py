@@ -17,6 +17,8 @@ FILE_RE = re.compile(r"(live\.m3u8|seg\d+\.ts)")
 # Twitch logins: 4–25 letters, digits and underscores (a few legacy ones are shorter).
 CHANNEL_RE = re.compile(r"[A-Za-z0-9_]{1,25}")
 VIDEO_RE = re.compile(r"(?:^|/)videos/([^/]*)")
+# Twitch's own share links write it as 1h2m3s; a bare number is seconds.
+OFFSET_RE = re.compile(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s?)?")
 READY_SEGMENTS = 3
 READY_TIMEOUT = 40.0
 # Once a recording is fully relayed the receiver is still about three segments behind:
@@ -37,6 +39,28 @@ def channel_name(value: str) -> str:
     return name
 
 
+def start_offset(value: str) -> int:
+    """Seconds from a recording link's ?t=; 0 when there is none or it is not a recording."""
+    path, _, query = value.strip().partition("?")
+    if not VIDEO_RE.search(path):
+        return 0
+    for param in query.split("&"):
+        key, _, t = param.partition("=")
+        if key == "t" and t and (m := OFFSET_RE.fullmatch(t.lower())):
+            h, mins, s = (int(g or 0) for g in m.groups())
+            return h * 3600 + mins * 60 + s
+    return 0
+
+
+def clock(seconds: int) -> str:
+    h, rest = divmod(seconds, 3600)
+    return f"{h}:{rest // 60:02}:{rest % 60:02}" if h else f"{rest // 60}:{rest % 60:02}"
+
+
+def describe(channel: str, quality: str, start: int = 0) -> str:
+    return f"twitch.tv/{channel} · {quality}" + (f" · с {clock(start)}" if start else "")
+
+
 def is_vod(channel: str) -> bool:
     return channel.startswith("videos/")
 
@@ -46,8 +70,10 @@ def ended(channel: str) -> str:
     return f"{what} twitch.tv/{channel} закончилась"
 
 
-def commands(channel: str, quality: str, playlist: Path) -> list[list[str]]:
-    source = ["streamlink", "--loglevel", "warning", "-O", f"twitch.tv/{channel}", quality]
+def commands(channel: str, quality: str, playlist: Path, start: int = 0) -> list[list[str]]:
+    offset = ["--hls-start-offset", str(start)] if start and is_vod(channel) else []
+    source = ["streamlink", "--loglevel", "warning", *offset, "-O", f"twitch.tv/{channel}",
+              quality]
     # streamlink hands a recording over as fast as it downloads; unpaced, the muxer would
     # delete segments long before the TV got to them.
     pace = ["-re"] if is_vod(channel) else []
@@ -65,8 +91,8 @@ def commands(channel: str, quality: str, playlist: Path) -> list[list[str]]:
 
 
 class Stream:
-    def __init__(self, channel: str, quality: str = "best"):
-        self.channel, self.quality = channel, quality
+    def __init__(self, channel: str, quality: str = "best", start: int = 0):
+        self.channel, self.quality, self.offset = channel, quality, start
         # Part of the URL the TV gets; a stale URL from a previous stream must not resolve.
         self.key = secrets.token_hex(8)
         self.dir = Path(tempfile.mkdtemp(prefix="tvcast-live-"))
@@ -77,7 +103,7 @@ class Stream:
         self._title: str | None = None
 
     def start(self, cmds: list[list[str]] | None = None):
-        source, hls = cmds or commands(self.channel, self.quality, self.playlist)
+        source, hls = cmds or commands(self.channel, self.quality, self.playlist, self.offset)
         for tool in (source[0], hls[0]):
             if not shutil.which(tool):
                 raise RuntimeError(f"не найден {tool}")

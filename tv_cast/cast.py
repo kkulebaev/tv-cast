@@ -615,7 +615,8 @@ class CastManager:
         mc.block_until_active(timeout=20)
         return session
 
-    def play_live(self, uuid: str, channel: str, quality: str = "best") -> Session | None:
+    def play_live(self, uuid: str, channel: str, quality: str = "best",
+                  start: int = 0) -> Session | None:
         """Waits for the first segments before casting, so it can take tens of seconds; a play
         or stop meanwhile cancels it (None)."""
         gen = self._bump(uuid)
@@ -623,7 +624,7 @@ class CastManager:
             cast = self.get(uuid)
             if uuid in self.sessions:
                 self.save(uuid)
-            stream = live.Stream(channel, quality)
+            stream = live.Stream(channel, quality, start)
             try:
                 stream.start()
                 ready = stream.wait_ready(lambda: self._gen.get(uuid, 0) != gen)
@@ -634,8 +635,9 @@ class CastManager:
             url = f"{base}/live/{stream.key}/{live.PLAYLIST}"
             title = stream.title
             session = Session(
-                item_id="", title=title, mode="live", reason=f"twitch.tv/{channel} · {quality}",
-                audio_index=None, sub_key=None, force_transcode=False, duration=0.0, url=url,
+                item_id="", title=title, mode="live",
+                reason=live.describe(channel, quality, start), audio_index=None, sub_key=None,
+                force_transcode=False, duration=0.0, url=url,
                 channel=channel,
             )
             with self._lock:

@@ -37,6 +37,37 @@ def test_only_a_recording_is_paced_and_ends_its_playlist(tmp_path):
     assert "delete_segments" in vod_cmd and "delete_segments+omit_endlist" not in vod_cmd
 
 
+@pytest.mark.parametrize(
+    ("value", "seconds"),
+    [
+        ("https://www.twitch.tv/videos/1?t=1h2m3s", 3723),
+        ("twitch.tv/videos/1?filter=all&t=05m10s", 310),
+        ("twitch.tv/videos/1?t=90", 90),
+        ("twitch.tv/videos/1?t=2H", 7200),
+        ("twitch.tv/videos/1", 0),
+        ("twitch.tv/videos/1?t=soon", 0),
+        ("twitch.tv/shroud?t=1h", 0),
+    ],
+)
+def test_start_offset_from_the_link(value, seconds):
+    assert live.start_offset(value) == seconds
+
+
+def test_a_recording_starts_at_the_offset(tmp_path):
+    (source, _), = [live.commands("videos/1", "best", tmp_path / "live.m3u8", 3723)]
+    assert source[source.index("--hls-start-offset") + 1] == "3723"
+    (source, _), = [live.commands("chan", "best", tmp_path / "live.m3u8", 3723)]
+    assert "--hls-start-offset" not in source
+    (source, _), = [live.commands("videos/1", "best", tmp_path / "live.m3u8")]
+    assert "--hls-start-offset" not in source
+
+
+def test_reason_names_the_start():
+    assert live.describe("videos/1", "best", 3723) == "twitch.tv/videos/1 · best · с 1:02:03"
+    assert live.describe("videos/1", "best", 65) == "twitch.tv/videos/1 · best · с 1:05"
+    assert live.describe("chan", "720p60") == "twitch.tv/chan · 720p60"
+
+
 def test_ended_message_says_what_ended():
     assert live.ended("chan") == "трансляция twitch.tv/chan закончилась"
     assert live.ended("videos/1") == "запись twitch.tv/videos/1 закончилась"
@@ -130,8 +161,9 @@ def test_only_muxer_files_are_served(name):
 
 
 class FakeStream:
-    def __init__(self, channel, quality="best"):
+    def __init__(self, channel, quality="best", start=0):
         self.channel, self.quality, self.key = channel, quality, "k" + channel
+        self.offset = start
         self.title = channel.upper()
         self.alive, self.stopped = True, False
 
@@ -218,6 +250,16 @@ def test_live_ignores_seek(manager):
     manager.play_live("tv", "chan")
     manager._casts["tv"].media_controller.seek = lambda t: pytest.fail("seeked a live stream")
     manager.control("tv", "seek", 30)
+
+
+def test_api_starts_a_recording_at_its_link_offset(monkeypatch):
+    calls = []
+    monkeypatch.setattr(app, "_target", lambda device: SimpleNamespace(
+        play_live=lambda *a: calls.append(a) or object()))
+    r = TestClient(app.app).post("/api/live", json={
+        "device": "tv", "channel": "https://www.twitch.tv/videos/2960360634?t=1h2m3s"})
+    assert r.json() == {"channel": "videos/2960360634", "started": True}
+    assert calls == [("tv", "videos/2960360634", "best", 3723)]
 
 
 def test_live_routes(monkeypatch, tmp_path):

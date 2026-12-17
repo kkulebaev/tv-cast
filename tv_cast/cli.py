@@ -63,8 +63,10 @@ def twitch(argv: list[str]):
         if not devices:
             time.sleep(1)
     tv = pick_device(devices, args.tv)
-    print(f"twitch.tv/{channel} ({args.quality}) → {tv['name']}, жду поток…", flush=True)
-    r = _api("/api/live", {"device": tv["id"], "channel": channel, "quality": args.quality},
+    print(f"{live.describe(channel, args.quality, live.start_offset(args.channel))} "
+          f"→ {tv['name']}, жду поток…", flush=True)
+    # The link as given: the server reads the recording's ?t= from it.
+    r = _api("/api/live", {"device": tv["id"], "channel": args.channel, "quality": args.quality},
              timeout=live.READY_TIMEOUT + 30)
     if not r.get("started"):
         sys.exit("запуск отменён: на телевизоре успели запустить другое")

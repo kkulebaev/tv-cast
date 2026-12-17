@@ -296,11 +296,12 @@ class DlnaManager:
             self._send(renderer, session)
             return session
 
-    def play_live(self, device: str, channel: str, quality: str = "best") -> Session | None:
+    def play_live(self, device: str, channel: str, quality: str = "best",
+                  start: int = 0) -> Session | None:
         renderer = self.get(device)
         gen = self._bump(device)
         with self._play_lock(device):
-            stream = live.Stream(channel, quality)
+            stream = live.Stream(channel, quality, start)
             try:
                 stream.start()
                 ready = stream.wait_ready(lambda: self._gen.get(device, 0) != gen)
@@ -311,7 +312,7 @@ class DlnaManager:
                    f"/live/{stream.key}/{live.PLAYLIST}")
             title = stream.title
             session = Session(title=title, url=url, meta=didl(title, url), mode="live",
-                              reason=f"twitch.tv/{channel} · {quality}", stream=stream,
+                              reason=live.describe(channel, quality, start), stream=stream,
                               channel=channel, quality=quality)
             if not ready or not self._replace(device, session, gen):
                 stream.stop()
