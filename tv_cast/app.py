@@ -308,6 +308,9 @@ async def stream(request: Request, item_id: str, mode: str = "remux",
     if mode not in ("remux", "transcode"):
         raise HTTPException(400, "mode")
     item = _item(item_id)
+    client = request.client.host if request.client else ""
+    if await run_in_threadpool(manager.reopened, client, f"{request.url.path}?{request.url.query}"):
+        raise HTTPException(503, "фильм запускается заново с места обрыва")
     try:
         probe = await run_in_threadpool(media.probe, item)
     except Exception as e:
@@ -315,7 +318,6 @@ async def stream(request: Request, item_id: str, mode: str = "remux",
     # May run a trial ffmpeg once (media.gpu_tonemap), which must not stall the event loop.
     cmd = await run_in_threadpool(media.ffmpeg_stream_cmd, item, probe, mode, audio, start)
     log.info("ffmpeg: %s", " ".join(cmd))
-    client = request.client.host if request.client else ""
     return StreamingResponse(_pipe(cmd, request, (client, item.id)), media_type="video/mp4")
 
 

@@ -105,6 +105,7 @@ def playing_cast(content_id, state="PLAYING", t=500.0):
                                    adjusted_current_time=t),
             stop=lambda: calls.append("stop")),
         quit_app=lambda: calls.append("quit"),
+        socket_client=SimpleNamespace(is_connected=True),
     )
 
 
@@ -251,6 +252,7 @@ def receiver():
     )
     return SimpleNamespace(loads=loads, media_controller=mc, app_id=None, app_display_name="",
                            cast_info=SimpleNamespace(host="127.0.0.1"),
+                           socket_client=SimpleNamespace(is_connected=True),
                            quit_app=lambda: loads.append("quit"),
                            status=SimpleNamespace(volume_level=0.5, volume_muted=False))
 
@@ -412,3 +414,163 @@ def test_autoplay_that_yields_to_another_app_says_so(series):
         time.sleep(0.02)
     assert m.errors["tv"] == "Dark · 2 серия не запущена: на телевизоре открыто YouTube"
     assert m.calls == []
+
+
+def test_unanswered_command_is_reported_not_crashed(series):
+    from pychromecast.error import RequestTimeout
+
+    m, _ = series
+    tv = receiver()
+
+    def play():
+        raise RequestTimeout("play", 10.0)
+
+    tv.media_controller.play = play
+    m.get = lambda uuid: tv
+    with pytest.raises(RuntimeError, match="не ответил"):
+        m.control("tv", "play")
+
+
+def stalled(series, buffering_for):
+    m, listener = series
+    m.play = lambda *args, **kw: (m.calls.append((args, kw)), m.started.set())[-1]
+    s = m.sessions["tv"]
+    s.last_pos = 1200.0
+    listener.new_media_status(status("BUFFERING"))
+    s.buffering_at = time.time() - buffering_for
+    return m, listener
+
+
+def test_load_stuck_buffering_is_loaded_again_once(series):
+    m, _ = stalled(series, cast.STALL_LIMIT + 1)
+    m.check_stall("tv")
+    assert m.started.wait(1)
+    m.check_stall("tv")
+    time.sleep(0.05)
+    assert len(m.calls) == 1
+    args, kw = m.calls[0]
+    assert args[1].id == "1" and args[2:6] == (2, "e4", 1200.0, False)
+    # Taken before the reload, so a play or stop since then supersedes it.
+    assert kw == {"gen": 0}
+
+
+def test_load_that_started_playing_is_left_alone(series):
+    m, listener = stalled(series, cast.STALL_LIMIT + 1)
+    listener.new_media_status(status("PLAYING"))
+    listener.new_media_status(status("BUFFERING"))
+    m.sessions["tv"].buffering_at = time.time() - cast.STALL_LIMIT - 1
+    m.check_stall("tv")
+    assert not m.started.wait(0.1)
+
+
+def test_short_buffering_is_not_a_stall(series):
+    m, _ = stalled(series, cast.STALL_LIMIT - 5)
+    m.check_stall("tv")
+    assert not m.started.wait(0.1)
+
+
+def test_position_does_not_run_on_while_the_tv_is_away():
+    m, _ = manager_with_session()
+    m._casts["tv"] = playing_cast("http://pc/stream/1.mp4?start=0")
+    m._casts["tv"].socket_client.is_connected = False
+    m.record("tv")
+    assert progress.store.get("1") == {}
+
+
+PATH = "/stream/1.mp4?start=0"
+
+
+@pytest.fixture
+def watching(series):
+    """The film has played for a while; a load made by a recovery starts playing at once."""
+    m, listener = series
+    s = m.sessions["tv"]
+    s.last_pos, s.playing_at = 1200.0, time.time() - 600
+    tv = m._casts["tv"] = receiver()
+
+    def play(uuid, item, audio, sub, start, force, gen=None):
+        m.calls.append((item.id, audio, sub, start, gen))
+        new = replace(s, url=f"http://pc/stream/1.mp4?start={start}", offset=start,
+                      playing_at=time.time(), recovering=False)
+        m.sessions["tv"] = new
+        m.started.set()
+        return new
+
+    m.play = play
+    return m, listener, s, tv
+
+
+def test_stream_asked_for_again_is_resumed_from_the_last_position(watching):
+    m, _, _, _ = watching
+    assert m.reopened("127.0.0.1", PATH)
+    assert m.started.wait(2)
+    # The receiver may retry the dead URL while the film is being loaded again.
+    m.reopened("127.0.0.1", PATH)
+    time.sleep(0.05)
+    assert m.calls == [("1", 2, "e4", 1200.0, 0)]
+
+
+def test_player_error_mid_film_resumes_it(watching):
+    m, listener, _, _ = watching
+    listener.new_media_status(status("IDLE", "ERROR"))
+    assert m.started.wait(2)
+    assert m.calls == [("1", 2, "e4", 1200.0, 0)]
+
+
+def test_resume_waits_for_the_tv_to_come_back(watching):
+    m, _, _, tv = watching
+    tv.socket_client.is_connected = False
+    assert m.reopened("127.0.0.1", PATH)
+    assert not m.started.wait(0.3)
+    tv.socket_client.is_connected = True
+    assert m.started.wait(2)
+
+
+def test_failed_resume_is_tried_again(watching):
+    m, _, _, _ = watching
+    m._stopping = SimpleNamespace(wait=lambda t: time.sleep(0.01), is_set=lambda: False)
+    play, attempts = m.play, []
+
+    def flaky(*args, **kw):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise OSError("not connected")
+        return play(*args, **kw)
+
+    m.play = flaky
+    assert m.reopened("127.0.0.1", PATH)
+    assert m.started.wait(2)
+    assert len(attempts) == 2
+
+
+@pytest.mark.parametrize("change", [
+    {"playing_at": None},  # the receiver opens a stream twice while loading it
+    {"paused": True},
+    {"recoveries": cast.RECOVER_TRIES, "offset": 1190.0},  # stuck on the same spot
+])
+def test_stream_is_served_when_there_is_nothing_to_resume(watching, change):
+    m, _, s, _ = watching
+    for name, value in change.items():
+        setattr(s, name, value)
+    assert not m.reopened("127.0.0.1", PATH)
+    assert not m.started.wait(0.1)
+
+
+def test_only_the_tv_itself_triggers_a_resume(watching):
+    m, _, _, _ = watching
+    assert not m.reopened("192.168.1.7", PATH)
+    assert not m.reopened("127.0.0.1", "/stream/1.mp4?start=600")
+    assert not m.started.wait(0.1)
+
+
+@pytest.mark.parametrize("stopped", [True, False])
+def test_resume_gives_way_to_the_user(watching, stopped):
+    m, _, s, tv = watching
+    tv.socket_client.is_connected = False
+    assert m.reopened("127.0.0.1", PATH)
+    if stopped:
+        m.end_session("tv", s)
+    else:
+        tv.app_id = "YouTube"
+    tv.socket_client.is_connected = True
+    assert not m.started.wait(0.5)

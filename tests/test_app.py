@@ -165,3 +165,13 @@ def test_poster_endpoint_revalidates_and_404s(monkeypatch, tmp_path):
     monkeypatch.setattr(posters, "locate", no_picture)
     assert client.get("/poster/abc.jpg").status_code == 404
     assert client.get("/poster/zzz.jpg").status_code == 404
+
+
+def test_reopened_stream_is_refused_before_ffmpeg_starts(monkeypatch):
+    asked = []
+    monkeypatch.setattr(app.manager, "reopened", lambda host, path: asked.append(path) or True)
+    monkeypatch.setattr(app, "_item", lambda _id: None)
+    r = TestClient(app.app).get("/stream/abc.mp4?mode=remux&start=12.500&audio=1")
+    assert r.status_code == 503
+    # Has to match the tail of the URL the TV was given, query included.
+    assert asked == ["/stream/abc.mp4?mode=remux&start=12.500&audio=1"]

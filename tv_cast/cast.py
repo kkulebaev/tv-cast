@@ -14,6 +14,7 @@ from pychromecast.controllers.media import (
     STREAM_TYPE_LIVE,
     MediaStatusListener,
 )
+from pychromecast.error import PyChromecastError
 
 from . import live, media, progress
 from .config import settings
@@ -21,6 +22,15 @@ from .config import settings
 log = logging.getLogger("tvcast.cast")
 # Long enough to reach the remote and cancel, short enough not to wait through an idle screen.
 AUTOPLAY_DELAY = 10.0
+# A load that hasn't started playing by then is stuck: the receiver sometimes sits on BUFFERING
+# for minutes with its socket buffer full, while the same URL loaded again starts at once.
+STALL_LIMIT = 25.0
+# The receiver may open a stream twice while loading it; a request this long after playback
+# began means it lost the connection.
+REOPEN_AFTER = 10.0
+RECOVER_TRIES = 3
+# How long a TV that dropped off Wi-Fi gets to come back.
+RECONNECT_LIMIT = 60.0
 
 
 @dataclass
@@ -43,6 +53,15 @@ class Session:
     started_at: float = field(default_factory=time.time)
     # Set for a Twitch channel: no file behind it, so no position, no "watched", no next episode.
     channel: str | None = None
+    playing_at: float | None = None
+    buffering_at: float | None = None
+    # One reload per load the user asked for: a file the TV can't play isn't retried forever.
+    retried: bool = False
+    paused: bool = False
+    recovering: bool = False
+    # Recoveries in a row without a minute of film between them: a spot the TV can't get past
+    # must not be replayed forever.
+    recoveries: int = 0
 
 
 @dataclass
@@ -62,8 +81,11 @@ class _Listener(MediaStatusListener):
         self.manager, self.uuid = manager, uuid
 
     def new_media_status(self, status):
+        self.manager.note_state(self.uuid, status)
         # A seek in a piped stream reloads the URL and reports the old one as IDLE/INTERRUPTED,
         # so only the end of the current URL closes the session. ERROR keeps it for its message.
+        if status.player_state == "IDLE" and status.idle_reason == "ERROR":
+            self.manager.on_error(self.uuid, status.content_id)
         if status.player_state != "IDLE" or status.idle_reason not in ("FINISHED", "CANCELLED"):
             return
         session = self.manager.sessions.get(self.uuid)
@@ -132,10 +154,155 @@ class CastManager:
         while not self._stopping.wait(10):
             for uuid in list(self.sessions):
                 self.save(uuid, flush=False)
+                self.check_stall(uuid)
             self.save(None)
             for uuid, stream in list(self.lives.items()):
                 if not stream.alive:
                     self._live_ended(uuid, stream)
+
+    def note_state(self, uuid: str, status):
+        session = self.sessions.get(uuid)
+        if session is None or status.content_id != session.url:
+            return
+        now = time.time()
+        state = status.player_state
+        if state == "BUFFERING":
+            if session.buffering_at is None:
+                session.buffering_at = now
+            return
+        if state in ("PLAYING", "PAUSED"):
+            session.paused = state == "PAUSED"
+        if state == "PLAYING":
+            if session.playing_at is None:
+                session.playing_at = now
+                log.info("%s started on %s after %.1f s", session.title, uuid,
+                         now - session.started_at)
+            elif session.buffering_at is not None and now - session.buffering_at >= 2:
+                log.info("%s rebuffered on %s for %.1f s", session.title, uuid,
+                         now - session.buffering_at)
+        session.buffering_at = None
+
+    def check_stall(self, uuid: str):
+        session = self.sessions.get(uuid)
+        if (session is None or session.channel or session.playing_at or session.retried
+                or session.buffering_at is None
+                or time.time() - session.buffering_at < STALL_LIMIT):
+            return
+        item = media.get(session.item_id)
+        if item is None:
+            return
+        session.retried = True
+        with self._lock:
+            gen = self._gen.get(uuid, 0)
+        log.warning("%s stuck buffering on %s for %.0f s; loading it again", session.title, uuid,
+                    time.time() - session.buffering_at)
+        # Off the tracker thread: a load blocks for up to 20 s while positions wait to be saved.
+        threading.Thread(target=self._reload, args=(uuid, session, item, gen),
+                         daemon=True).start()
+
+    def _reload(self, uuid: str, session: Session, item: media.Item, gen: int):
+        try:
+            # gen makes a play or stop since then win over this reload.
+            new = self.play(uuid, item, session.audio_index, session.sub_key, session.last_pos,
+                            session.force_transcode, gen=gen)
+        except Exception:
+            log.exception("could not reload %s on %s", session.title, uuid)
+            return
+        if new is not None:
+            new.retried = True
+
+    def on_error(self, uuid: str, url: str):
+        session = self.sessions.get(uuid)
+        if session is not None and session.url == url:
+            self._recover(uuid, session)
+
+    def reopened(self, host: str, path: str) -> bool:
+        """Whether this request is a TV asking again for a stream it was already playing.
+
+        After losing the connection the receiver opens the URL anew and expects the bytes that
+        come next, but a piped stream can only start over, and the decoder fails on that. So the
+        request is to be refused: the film gets loaded again from where it stopped."""
+        with self._lock:
+            found = next(((u, s) for u, s in self.sessions.items()
+                          if s.url.endswith(path) and u in self._casts
+                          and self._casts[u].cast_info.host == host), None)
+        if found is None:
+            return False
+        uuid, session = found
+        if session.recovering:
+            return True
+        if session.playing_at is None or time.time() - session.playing_at < REOPEN_AFTER:
+            return False
+        return self._recover(uuid, session)
+
+    def _recover(self, uuid: str, session: Session) -> bool:
+        item = media.get(session.item_id)
+        with self._lock:
+            if session.recovering:
+                return True
+            # A paused film must not start playing by itself.
+            if (item is None or session.channel or session.playing_at is None or session.paused
+                    or self.sessions.get(uuid) is not session):
+                return False
+            streak = session.recoveries if session.last_pos - session.offset < 60 else 0
+            if streak >= RECOVER_TRIES:
+                return False
+            session.recovering = True
+            gen = self._gen.get(uuid, 0)
+        log.warning("%s lost its stream on %s at %.0f s; resuming", session.title, uuid,
+                    session.last_pos)
+        # Called from the socket thread and from a web request; a load would block either.
+        threading.Thread(target=self._resume, args=(uuid, session, item, gen, streak + 1),
+                         daemon=True).start()
+        return True
+
+    def _resume(self, uuid: str, lost: Session, item: media.Item, gen: int, recoveries: int):
+        current, pos = lost, lost.last_pos
+        for _ in range(RECOVER_TRIES):
+            if not self._wait(lambda: self._connected(uuid), RECONNECT_LIMIT):
+                break
+            # Stopped from the TV's own remote, which leaves the generation as it was.
+            if self.sessions.get(uuid) is not current or self._other_app(uuid):
+                return
+            try:
+                new = self.play(uuid, item, lost.audio_index, lost.sub_key, pos,
+                                lost.force_transcode, gen=gen)
+            except Exception:
+                log.exception("could not resume %s on %s", lost.title, uuid)
+                current = self.sessions.get(uuid)
+                if current is None:
+                    return
+                self._stopping.wait(2)
+                continue
+            if new is None:
+                return
+            new.retried, new.recoveries, current = True, recoveries, new
+            # A command sent into a connection that is dying gets lost without an error.
+            if self._wait(lambda s=new: s.playing_at or self.sessions.get(uuid) is not s,
+                          STALL_LIMIT):
+                return
+        if self._stopping.is_set():
+            return
+        log.warning("gave up resuming %s on %s", lost.title, uuid)
+        current.recovering = False
+        current.error = "связь с телевизором прервалась, продолжить не удалось"
+
+    def _other_app(self, uuid: str) -> bool:
+        with self._lock:
+            cast = self._casts.get(uuid)
+        return cast is not None and cast.app_id not in (None, APP_MEDIA_RECEIVER)
+
+    def _connected(self, uuid: str) -> bool:
+        with self._lock:
+            cast = self._casts.get(uuid)
+        return cast is not None and cast.socket_client.is_connected
+
+    def _wait(self, ready, limit: float) -> bool:
+        deadline = time.monotonic() + limit
+        while not ready():
+            if time.monotonic() >= deadline or self._stopping.wait(0.2):
+                return False
+        return True
 
     def _drop_live(self, uuid: str):
         with self._lock:
@@ -297,6 +464,9 @@ class CastManager:
         with self._lock:
             cast = self._casts.get(uuid)
         if session is None or cast is None or session.channel:
+            return
+        # The clock is extrapolated from the last status, so it would run on without the TV.
+        if not cast.socket_client.is_connected:
             return
         ms = cast.media_controller.status
         # Between a seek and the new load the receiver still reports the old URL's clock.
@@ -491,6 +661,13 @@ class CastManager:
             return session
 
     def control(self, uuid: str, action: str, value: float | None = None):
+        try:
+            return self._control(uuid, action, value)
+        except PyChromecastError as e:
+            # A receiver busy buffering a stream can leave a command unanswered for good.
+            raise RuntimeError("телевизор не ответил на команду, попробуйте ещё раз") from e
+
+    def _control(self, uuid: str, action: str, value: float | None = None):
         cast = self.get(uuid)
         mc = cast.media_controller
         session = self.sessions.get(uuid)
