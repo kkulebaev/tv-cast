@@ -80,6 +80,14 @@ def test_transcode_seeks_to_the_exact_time(no_vaapi):
     cmd = media.ffmpeg_stream_cmd(item(), probe(), "transcode", None, 12.5)
     assert cmd[cmd.index("-ss") + 1] == "12.500"
     assert "-noaccurate_seek" not in cmd
+
+
+def test_mp4_fragments_are_too_short_to_push_the_audio_away(no_vaapi):
+    cmd = media.ffmpeg_stream_cmd(item(), probe(), "remux", None, 0)
+    assert int(cmd[cmd.index("-frag_duration") + 1]) <= 500_000
+    assert "frag_keyframe" not in cmd[cmd.index("-movflags") + 1]
+
+
 def test_remux_tags_hevc_as_hvc1(no_vaapi):
     cmd = media.ffmpeg_stream_cmd(item(), probe(video_codec="hevc"), "remux", None, 0)
     assert "hvc1" in cmd

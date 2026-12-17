@@ -443,11 +443,12 @@ def ffmpeg_stream_cmd(
         else:
             cmd += ["-c:a", "aac", "-ac", "2", "-b:a", "192k"]
 
-    cmd += [
-        "-sn", "-dn",
-        # Fragmented MP4 can be written to a pipe; a regular MP4 needs a seekable output.
-        "-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "pipe:1",
-    ]
+    cmd += ["-sn", "-dn"]
+    # Fragmented MP4 can be written to a pipe; a regular MP4 needs a seekable output.
+    # A fragment holds its video first and the audio after it. Cut at keyframes, a 4K film
+    # puts the first audio megabytes in, past what the receiver probes, and plays silent.
+    cmd += ["-f", "mp4", "-movflags", "empty_moov+default_base_moof",
+            "-frag_duration", "200000", "pipe:1"]
     return cmd
 
 
