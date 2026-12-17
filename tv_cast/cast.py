@@ -336,7 +336,7 @@ class CastManager:
             on_tv = session is not None and session.url.endswith(f"/{stream.key}/{live.PLAYLIST}")
             if on_tv:
                 del self.sessions[uuid]
-                self.errors[uuid] = f"трансляция twitch.tv/{stream.channel} закончилась"
+                self.errors[uuid] = live.ended(stream.channel)
             cast = self._casts.get(uuid)
         stream.stop()
         log.info("twitch.tv/%s ended on %s", stream.channel, uuid)
@@ -632,8 +632,9 @@ class CastManager:
                 raise
             base = f"http://{local_ip_for(cast.cast_info.host)}:{settings.port}"
             url = f"{base}/live/{stream.key}/{live.PLAYLIST}"
+            title = stream.title
             session = Session(
-                item_id="", title=channel, mode="live", reason=f"twitch.tv/{channel} · {quality}",
+                item_id="", title=title, mode="live", reason=f"twitch.tv/{channel} · {quality}",
                 audio_index=None, sub_key=None, force_transcode=False, duration=0.0, url=url,
                 channel=channel,
             )
@@ -657,9 +658,9 @@ class CastManager:
             mc = cast.media_controller
             mc.play_media(
                 url, "application/x-mpegURL",
-                title=channel,
+                title=title,
                 stream_type=STREAM_TYPE_LIVE,
-                metadata={"metadataType": METADATA_TYPE_GENERIC, "title": channel,
+                metadata={"metadataType": METADATA_TYPE_GENERIC, "title": title,
                           "subtitle": "Twitch"},
             )
             mc.block_until_active(timeout=20)

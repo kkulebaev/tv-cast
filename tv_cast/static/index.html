@@ -201,7 +201,7 @@
       <button id="layout" title="Сетка или список"></button>
     </div>
     <form id="twitch" class="toolbar">
-      <input id="tw" type="text" aria-label="Twitch-канал" list="twrecent" placeholder="Twitch-канал или ссылка" autocomplete="off" enterkeyhint="go">
+      <input id="tw" type="text" aria-label="Twitch-канал или запись" list="twrecent" placeholder="Twitch-канал или ссылка на запись" autocomplete="off" enterkeyhint="go">
       <datalist id="twrecent"></datalist>
       <button class="primary">▶︎ Twitch</button>
     </form>
@@ -758,9 +758,10 @@ function renderTracks(s) {
 
 function showTime(pos) {
   if (st?.session?.channel) {
-    $$(".pos").forEach(el => el.textContent = "● в эфире");
+    const label = st.session.channel.startsWith("videos/") ? "● запись" : "● в эфире";
+    $$(".pos").forEach(el => el.textContent = label);
     $$(".dur").forEach(el => el.textContent = "");
-    $("#bartime").textContent = "● в эфире · Twitch";
+    $("#bartime").textContent = label + " · Twitch";
     return;
   }
   const dur = st?.duration || 0;

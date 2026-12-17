@@ -309,7 +309,8 @@ class DlnaManager:
                 raise
             url = (f"http://{local_ip_for(renderer.host)}:{settings.port}"
                    f"/live/{stream.key}/{live.PLAYLIST}")
-            session = Session(title=channel, url=url, meta=didl(channel, url), mode="live",
+            title = stream.title
+            session = Session(title=title, url=url, meta=didl(title, url), mode="live",
                               reason=f"twitch.tv/{channel} · {quality}", stream=stream,
                               channel=channel, quality=quality)
             if not ready or not self._replace(device, session, gen):
@@ -401,7 +402,7 @@ class DlnaManager:
             return
         if s.stream and not s.stream.alive:
             self._end(device, send_stop=True,
-                      error=f"трансляция twitch.tv/{s.channel} закончилась")
+                      error=live.ended(s.channel))
             return
         state = self._transport_state(renderer)
         now = time.monotonic()

@@ -14,16 +14,67 @@ from tv_cast import app, cast, cli, live, progress
         ("dota2_paragon_ru", "dota2_paragon_ru"),
         ("https://www.twitch.tv/Dota2_Paragon_RU/", "dota2_paragon_ru"),
         ("twitch.tv/shroud?sr=a", "shroud"),
+        ("https://www.twitch.tv/videos/2960360634", "videos/2960360634"),
+        ("twitch.tv/videos/2960360634?t=1h2m3s", "videos/2960360634"),
+        ("videos/2960360634/", "videos/2960360634"),
     ],
 )
 def test_channel_name_accepts_logins_and_links(value, name):
     assert live.channel_name(value) == name
 
 
-@pytest.mark.parametrize("value", ["", "two words", "chan!", "x" * 26])
+@pytest.mark.parametrize("value", ["", "two words", "chan!", "x" * 26, "twitch.tv/videos/abc"])
 def test_channel_name_rejects_anything_else(value):
     with pytest.raises(ValueError):
         live.channel_name(value)
+
+
+def test_only_a_recording_is_paced_and_ends_its_playlist(tmp_path):
+    (_, live_cmd), (_, vod_cmd) = (live.commands(c, "best", tmp_path / "live.m3u8")
+                                   for c in ("chan", "videos/1"))
+    assert "-re" not in live_cmd and "-re" in vod_cmd
+    assert "delete_segments+omit_endlist" in live_cmd
+    assert "delete_segments" in vod_cmd and "delete_segments+omit_endlist" not in vod_cmd
+
+
+def test_ended_message_says_what_ended():
+    assert live.ended("chan") == "трансляция twitch.tv/chan закончилась"
+    assert live.ended("videos/1") == "запись twitch.tv/videos/1 закончилась"
+
+
+def finished(code):
+    return [[sys.executable, "-c", f"raise SystemExit({code})"]] * 2
+
+
+def test_a_fully_relayed_recording_stays_alive_while_the_tv_catches_up(monkeypatch):
+    s = live.Stream("videos/1")
+    s.start(finished(0))
+    try:
+        for p in s._procs:
+            p.wait()
+        assert s.alive
+        monkeypatch.setattr(live, "VOD_TAIL", 0)
+        assert not s.alive
+    finally:
+        s.stop()
+
+
+@pytest.mark.parametrize(("channel", "code"), [("chan", 0), ("videos/1", 1)])
+def test_an_ended_broadcast_or_failed_recording_is_dead_at_once(channel, code):
+    s = live.Stream(channel)
+    s.start(finished(code))
+    try:
+        for p in s._procs:
+            p.wait()
+        assert not s.alive
+    finally:
+        s.stop()
+
+
+def test_a_recording_without_metadata_gets_its_id_as_title():
+    s = live.Stream("videos/2960360634")
+    assert s.title == "Запись 2960360634"
+    assert live.Stream("chan").title == "chan"
 
 
 def fake_cmds(stream, segments=3, source_runs=True):
@@ -81,6 +132,7 @@ def test_only_muxer_files_are_served(name):
 class FakeStream:
     def __init__(self, channel, quality="best"):
         self.channel, self.quality, self.key = channel, quality, "k" + channel
+        self.title = channel.upper()
         self.alive, self.stopped = True, False
 
     def start(self):
@@ -122,7 +174,8 @@ def test_play_live_casts_the_local_playlist(manager):
     (_, url, ctype, kw), = manager._casts["tv"].calls
     assert url.endswith("/live/kchan/live.m3u8") and url == s.url
     assert (ctype, kw["stream_type"]) == ("application/x-mpegURL", cast.STREAM_TYPE_LIVE)
-    assert manager.sessions["tv"] is s and s.channel == "chan"
+    assert manager.sessions["tv"] is s and s.channel == "chan" and s.title == "CHAN"
+    assert kw["metadata"]["title"] == "CHAN"
     assert manager.lives["tv"].quality == "720p"
 
 

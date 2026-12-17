@@ -47,8 +47,8 @@ def _names(devices: list[dict]) -> str:
 
 def twitch(argv: list[str]):
     p = argparse.ArgumentParser(prog="tvcast twitch",
-                                description="Показать Twitch-канал на телевизоре.")
-    p.add_argument("channel", help="логин канала или ссылка twitch.tv/…")
+                                description="Показать Twitch-канал или запись на телевизоре.")
+    p.add_argument("channel", help="логин канала, ссылка twitch.tv/… или twitch.tv/videos/…")
     p.add_argument("quality", nargs="?", default="best", help="качество streamlink (best)")
     p.add_argument("--tv", default=settings.tv, help="имя, модель или IP телевизора")
     args = p.parse_args(argv)

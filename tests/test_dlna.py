@@ -32,6 +32,7 @@ def test_a_device_without_av_transport_is_not_a_renderer():
 class Stream:
     def __init__(self, channel, quality="best"):
         self.channel, self.quality, self.key = channel, quality, "k"
+        self.title = channel
         self.alive, self.stopped = True, False
 
     def start(self):
