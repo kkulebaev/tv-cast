@@ -1,9 +1,10 @@
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
-from tv_cast import app, dlna, live
+from tv_cast import app, dlna, live, media, progress
 
 LOCATION = "http://192.168.3.35:38237/upnp/dev/93f9/desc"
 DESC = """<?xml version="1.0"?><root><device>
@@ -46,12 +47,15 @@ class Stream:
 @pytest.fixture
 def tv(monkeypatch):
     """A renderer that answers with `state` and records the actions sent to it."""
-    sent, state = [], {"now": "STOPPED"}
+    sent, state, bodies = [], {"now": "STOPPED", "rel": "00:00:00"}, {}
 
     def soap(url, action, body="", service=dlna.AVT, timeout=5):
         sent.append(action)
+        bodies[action] = body
         if action == "GetTransportInfo":
             return f"<CurrentTransportState>{state['now']}</CurrentTransportState>"
+        if action == "GetPositionInfo":
+            return f"<RelTime>{state['rel']}</RelTime>"
         return ""
 
     clock = {"t": 1000.0}
@@ -61,15 +65,17 @@ def tv(monkeypatch):
     monkeypatch.setattr(dlna, "local_ip_for", lambda host: "192.168.3.116")
     monkeypatch.setattr(live, "Stream", Stream)
     m = dlna.DlnaManager(lambda: "192.168.3.116")
+    monkeypatch.setattr(m, "discover", lambda: None)
     r = dlna.parse_description(LOCATION, DESC)
     m.renderers[r.id] = r
-    return SimpleNamespace(m=m, id=r.id, sent=sent, state=state, clock=clock)
+    return SimpleNamespace(m=m, id=r.id, sent=sent, state=state, clock=clock, bodies=bodies)
 
 
 def test_play_live_hands_the_playlist_to_the_renderer(tv):
     s = tv.m.play_live(tv.id, "chan")
     assert s.url == "http://192.168.3.116:8765/live/k/live.m3u8"
-    assert tv.sent == ["Stop", "SetAVTransportURI", "Play", "SetMute", "SetVolume"]
+    assert tv.sent == ["GetTransportInfo", "Stop", "SetAVTransportURI", "Play", "SetMute",
+                       "SetVolume"]
     assert tv.m.status(tv.id)["session"]["channel"] == "chan"
 
 
@@ -125,6 +131,91 @@ def test_salute_cast_twin_is_hidden_behind_its_dlna_side(monkeypatch):
     assert ids == ["c2", "dlna:x"]
 
 
-def test_films_are_not_sent_to_a_dlna_tv():
-    r = TestClient(app.app).post("/api/play", json={"device": "dlna:x", "item": "1"})
-    assert r.status_code == 422
+FILM = media.Item("abc", Path("/m/Film.mkv"), "Film.mkv", 1, 0.0)
+
+
+@pytest.fixture
+def film(monkeypatch):
+    monkeypatch.setattr(media, "probe", lambda item: SimpleNamespace(duration=1500.0))
+    monkeypatch.setattr(media, "dlna_plan", lambda p, audio, force: ("remux", "why"))
+    monkeypatch.setattr(media, "keyframe_before", lambda item, t: t)
+    monkeypatch.setattr(media, "get", lambda item_id: FILM if item_id == FILM.id else None)
+    return FILM
+
+
+def playing(tv, rel):
+    tv.state.update(now="PLAYING", rel=rel)
+    tv.m.check(tv.id)
+
+
+def test_film_goes_to_the_renderer_as_piped_mpeg_ts(tv, film):
+    s = tv.m.play(tv.id, film, audio_index=2, start=600.0)
+    assert s.url == ("http://192.168.3.116:8765/stream/abc.ts"
+                     f"?mode=remux&start=600.000&key={s.key}&audio=2")
+    assert "video/mpeg" in tv.bodies["SetAVTransportURI"]
+    st = tv.m.status(tv.id)
+    assert st["session"]["item_id"] == "abc" and st["session"]["channel"] is None
+
+
+def test_switching_streams_skips_the_stop_that_breaks_salute(tv, film):
+    tv.m.play(tv.id, film)
+    tv.state["now"] = "PLAYING"
+    tv.sent.clear()
+    tv.m.control(tv.id, "seek", 900.0)
+    assert "Stop" not in tv.sent and "SetAVTransportURI" in tv.sent
+
+
+def test_film_position_counts_from_where_the_stream_started(tv, film):
+    tv.m.play(tv.id, film, start=600.0)
+    playing(tv, "00:01:40")
+    assert tv.m.status(tv.id)["position"] == 700.0
+    assert progress.store.get("abc")["pos"] == 700.0
+
+
+def test_seek_restarts_the_stream_there(tv, film):
+    tv.m.play(tv.id, film, audio_index=2)
+    playing(tv, "00:02:00")
+    tv.m.control(tv.id, "seek", 900.0)
+    s = tv.m.sessions[tv.id]
+    assert s.offset == 900.0 and "start=900.000" in s.url and "audio=2" in s.url
+    assert progress.store.get("abc")["pos"] == 120.0
+
+
+def test_stop_near_the_end_marks_the_film_watched(tv, film):
+    tv.m.play(tv.id, film)
+    playing(tv, "00:24:50")
+    tv.state["now"] = "STOPPED"
+    tv.m.check(tv.id)
+    assert tv.id not in tv.m.sessions
+    assert progress.store.get("abc")["watched"] is True
+    assert tv.m.status(tv.id)["after"] == "abc"
+
+
+def test_stop_on_the_remote_mid_film_keeps_the_position(tv, film):
+    tv.m.play(tv.id, film)
+    playing(tv, "00:05:00")
+    tv.state["now"] = "STOPPED"
+    tv.m.check(tv.id)
+    tv.clock["t"] += dlna.STOPPED_GRACE
+    tv.m.check(tv.id)
+    assert tv.id not in tv.m.sessions
+    saved = progress.store.get("abc")
+    assert saved["pos"] == 300.0 and not saved["watched"]
+
+
+def test_play_on_a_dlna_tv_drops_the_subtitles(monkeypatch):
+    calls = []
+    monkeypatch.setattr(media, "get", lambda item_id: FILM)
+    monkeypatch.setattr(app.renderers, "play", lambda *a: calls.append(a) or SimpleNamespace(
+        mode="remux", reason="why"))
+    r = TestClient(app.app).post("/api/play", json={"device": "dlna:x", "item": "abc",
+                                                    "audio": 2, "sub": "e4", "start": 5})
+    assert r.status_code == 200
+    assert calls == [("dlna:x", FILM, 2, 5.0, False)]
+
+
+def test_a_replaced_film_stream_is_refused(monkeypatch, film):
+    monkeypatch.setattr(app.renderers, "is_current", lambda key: key == "now")
+    client = TestClient(app.app)
+    assert client.get("/stream/abc.ts?key=old").status_code == 404
+    assert client.head("/stream/abc.ts?key=now").headers["content-type"] == "video/mpeg"

@@ -92,13 +92,15 @@ async def library():
 
 
 @app.get("/api/item/{item_id}")
-async def item_info(item_id: str, audio: int | None = None, transcode: bool = False):
+async def item_info(item_id: str, audio: int | None = None, transcode: bool = False,
+                    device: str = ""):
     item = _item(item_id)
     try:
         probe = await run_in_threadpool(media.probe, item)
     except Exception as e:
         raise HTTPException(422, f"ffprobe не смог прочитать файл: {e}") from e
-    mode, reason = media.plan(probe, audio, transcode)
+    plan = media.dlna_plan if dlna.is_dlna(device) else media.plan
+    mode, reason = plan(probe, audio, transcode)
     return {"id": item.id, "title": item.title, "rel": item.rel,
             "series": item.series, "season": item.season, "episode": item.episode,
             "progress": progress.store.get(item.id),
@@ -149,16 +151,17 @@ def _carry_tracks(like: media.Item, audio: int | None, sub: str | None, item: me
 
 @app.post("/api/play")
 async def play(req: PlayRequest):
-    if dlna.is_dlna(req.device):
-        raise HTTPException(422, "на этот телевизор можно отправить только Twitch")
     item = _item(req.item)
     audio, sub = req.audio, req.sub
     if req.like and req.like != req.item and (like := media.get(req.like)):
         audio, sub = await run_in_threadpool(_carry_tracks, like, audio, sub, item)
+    if dlna.is_dlna(req.device):
+        # DLNA carries no subtitle track, so the choice is dropped here.
+        call = (renderers.play, req.device, item, audio, req.start, req.transcode)
+    else:
+        call = (manager.play, req.device, item, audio, sub, req.start, req.transcode)
     try:
-        s = await run_in_threadpool(
-            manager.play, req.device, item, audio, sub, req.start, req.transcode
-        )
+        s = await run_in_threadpool(*call)
     except KeyError as e:
         raise HTTPException(404, "телевизор не найден") from e
     return {"mode": s.mode, "reason": s.reason}
@@ -302,12 +305,25 @@ async def _pipe(cmd: list[str], request: Request, key: tuple[str, str],
             log.warning("ffmpeg (%s): %s", proc.returncode, err[-500:])
 
 
-@app.get("/stream/{item_id}.mp4")
-async def stream(request: Request, item_id: str, mode: str = "remux",
-                 audio: int | None = None, start: float = 0.0):
+# MPEG-TS is for DLNA TVs; SaluteTV lists video/mpeg among its formats, not video/mp2t.
+STREAM_FORMATS = {"mp4": ("mp4", "video/mp4"), "ts": ("mpegts", "video/mpeg")}
+
+
+@app.api_route("/stream/{item_id}.{ext}", methods=["GET", "HEAD"])
+async def stream(request: Request, item_id: str, ext: str, mode: str = "remux",
+                 audio: int | None = None, start: float = 0.0, key: str | None = None):
     if mode not in ("remux", "transcode"):
         raise HTTPException(400, "mode")
+    if ext not in STREAM_FORMATS:
+        raise HTTPException(404, "нет такого формата")
+    container, media_type = STREAM_FORMATS[ext]
+    if key is not None and not renderers.is_current(key):
+        raise HTTPException(404, "поток уже заменён")
     item = _item(item_id)
+    if request.method == "HEAD":
+        # The DLNA player asks for the type before playing; an ffmpeg for that would only
+        # compete with the real request's one.
+        return Response(media_type=media_type)
     client = request.client.host if request.client else ""
     if await run_in_threadpool(manager.reopened, client, f"{request.url.path}?{request.url.query}"):
         raise HTTPException(503, "фильм запускается заново с места обрыва")
@@ -316,9 +332,10 @@ async def stream(request: Request, item_id: str, mode: str = "remux",
     except Exception as e:
         raise HTTPException(422, f"ffprobe не смог прочитать файл: {e}") from e
     # May run a trial ffmpeg once (media.gpu_tonemap), which must not stall the event loop.
-    cmd = await run_in_threadpool(media.ffmpeg_stream_cmd, item, probe, mode, audio, start)
+    cmd = await run_in_threadpool(media.ffmpeg_stream_cmd, item, probe, mode, audio, start,
+                                  container)
     log.info("ffmpeg: %s", " ".join(cmd))
-    return StreamingResponse(_pipe(cmd, request, (client, item.id)), media_type="video/mp4")
+    return StreamingResponse(_pipe(cmd, request, (client, item.id)), media_type=media_type)
 
 
 @app.get("/subs/{item_id}/{key}.vtt")

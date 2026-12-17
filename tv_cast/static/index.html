@@ -381,6 +381,8 @@ async function loadDevices() {
   if (!list.length) setTimeout(loadDevices, 2000);
 }
 // Only Cast entries carry "connected"; the model already says DLNA for some renderers, so don't repeat it.
+// DLNA has no subtitle track, so its films go without them.
+const isDlna = () => { const d = devices.find(d => d.id === curDevice); return !!d && !("connected" in d); };
 function devSub(d) {
   const kind = "connected" in d ? "Chromecast" : "DLNA";
   return d.model && d.model.includes(kind) ? d.model : [d.model, kind].filter(Boolean).join(" · ");
@@ -414,6 +416,8 @@ function pickDevice(id) {
     try { localStorage.setItem("tvcast.device", id); } catch {}
     setConn("warn", "Подключаюсь…");
     renderDevices();
+    // The way a film is sent, and whether subtitles go along, depends on the TV.
+    if (selected && route.item === selected.id && $("#audio")) openItem(selected.id, chosenTracks());
   }
   closeDevMenu(true);
 }
@@ -579,6 +583,7 @@ async function openItem(id, opts) {
   const q = new URLSearchParams();
   if (opts.audio != null) q.set("audio", opts.audio);
   if (opts.transcode) q.set("transcode", "true");
+  if (device()) q.set("device", device());
   $("#detail").innerHTML = '<div class="empty">Читаю файл…</div>';
   let data;
   try { data = await api("/api/item/" + id + "?" + q); }
@@ -597,7 +602,7 @@ async function openItem(id, opts) {
     '<div class="meta">' + p.width + "×" + p.height + " · " + esc(p.video_codec) + " " + esc(p.video_profile) + " · " + fmt(p.duration) + "</div>" +
     '<div style="margin-top:8px"><span class="badge b-' + data.mode + '">' + MODES[data.mode] + '</span> <span class="meta">' + esc(data.reason) + "</span></div>" +
     '<div class="row"><label>Звук</label><select id="audio">' + (audio || "<option>нет</option>") + "</select></div>" +
-    '<div class="row"><label>Субтитры</label><select id="sub">' + subs + "</select></div>" +
+    '<div class="row"' + (isDlna() ? " hidden" : "") + '><label>Субтитры</label><select id="sub">' + subs + "</select></div>" +
     '<div class="row"><label>Качество</label><label><input type="checkbox" id="tc" ' + (opts.transcode ? "checked" : "") + "> перекодировать (если на ТВ нет картинки)</label></div>" +
     '<div class="actions"><button class="primary" id="play">▶︎ Показать на ТВ</button><button id="resume" hidden></button>' +
     '<button id="watched"></button><button id="nextep" hidden></button></div>';
@@ -743,6 +748,7 @@ async function loadProbe(id) {
 function renderTracks(s) {
   if (!probe || !s || document.activeElement?.closest("#rtracks")) { $("#rtracks").hidden = !probe || !s; return; }
   $("#rtracks").hidden = false;
+  $("#rsubs").closest(".row").hidden = isDlna();
   const a = s.audio_index ?? probe.audio.find(x => x.default)?.index;
   $("#raudio").innerHTML = probe.audio.map(x => '<option value="' + x.index + '" ' + (x.index === a ? "selected" : "") + ">" +
     esc([x.lang, x.title, x.codec, x.channels ? x.channels + "ch" : ""].filter(Boolean).join(" · ")) + "</option>").join("");

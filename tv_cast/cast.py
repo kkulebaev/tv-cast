@@ -101,7 +101,24 @@ class _Listener(MediaStatusListener):
         log.warning("load failed on %s: %s", self.uuid, error_code)
 
 
-def _episode_label(item: media.Item) -> str:
+def next_for(session, gen: int = 0) -> NextUp | None:
+    """The episode after the session's one, with its audio and subtitles matched to it."""
+    item = media.get(session.item_id)
+    nxt = media.next_episode(item) if item else None
+    if nxt is None:
+        return None
+    prev, probe = media.probe(item), media.probe(nxt)
+    return NextUp(
+        item=nxt,
+        audio_index=media.match_audio(prev, session.audio_index, probe),
+        sub_key=media.match_sub(prev, session.sub_key, probe),
+        force_transcode=session.force_transcode,
+        at=time.time(),
+        gen=gen,
+    )
+
+
+def episode_label(item: media.Item) -> str:
     if item.series:
         return f"{item.series} · {media.episode_label(item)}"
     return item.title
@@ -394,19 +411,7 @@ class CastManager:
                              daemon=True).start()
 
     def next_for(self, session: Session, gen: int = 0) -> NextUp | None:
-        item = media.get(session.item_id)
-        nxt = media.next_episode(item) if item else None
-        if nxt is None:
-            return None
-        prev, probe = media.probe(item), media.probe(nxt)
-        return NextUp(
-            item=nxt,
-            audio_index=media.match_audio(prev, session.audio_index, probe),
-            sub_key=media.match_sub(prev, session.sub_key, probe),
-            force_transcode=session.force_transcode,
-            at=time.time(),
-            gen=gen,
-        )
+        return next_for(session, gen)
 
     def queue_next(self, uuid: str, session: Session, gen: int, delay: float = AUTOPLAY_DELAY):
         try:
@@ -440,7 +445,7 @@ class CastManager:
             cast = self._casts.get(uuid)
         if cast is not None and cast.app_id not in (None, APP_MEDIA_RECEIVER):
             log.info("not starting %s: %s is open on the TV", up.item.rel, cast.app_display_name)
-            self._fail(uuid, gen, f"{_episode_label(up.item)} не запущена: на телевизоре "
+            self._fail(uuid, gen, f"{episode_label(up.item)} не запущена: на телевизоре "
                                   f"открыто {cast.app_display_name or 'другое приложение'}")
             return
         try:
@@ -448,7 +453,7 @@ class CastManager:
                       gen=gen)
         except Exception:
             log.exception("could not start %s", up.item.rel)
-            self._fail(uuid, gen, f"не удалось запустить {_episode_label(up.item)}")
+            self._fail(uuid, gen, f"не удалось запустить {episode_label(up.item)}")
 
     def _fail(self, uuid: str, gen: int, message: str):
         with self._lock:
@@ -724,7 +729,7 @@ class CastManager:
                         raise
                     except Exception as e:
                         raise RuntimeError(
-                            f"не удалось запустить {_episode_label(up.item)}") from e
+                            f"не удалось запустить {episode_label(up.item)}") from e
             case "cancel_next":
                 self.cancel_next(uuid)
             case "volume":
