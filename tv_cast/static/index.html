@@ -702,8 +702,10 @@ function setVol(v) {
   $$(".vol").forEach(el => el.value = Math.round(volTarget * 100));
   ctl("volume", volTarget);
 }
+const playing = () => st?.state === "PLAYING" || st?.state === "BUFFERING";
 const actions = {
-  toggle: () => ctl(st?.state === "PLAYING" ? "pause" : "play"),
+  // A buffering receiver is still playing: it leaves "play" unanswered.
+  toggle: () => ctl(playing() ? "pause" : "play"),
   stop: () => ctl("stop"),
   back: () => seekBy(-30),
   fwd: () => seekBy(30),
@@ -768,7 +770,7 @@ function renderPlayer() {
   $("#now").textContent = title;
   $("#rtitle").textContent = title;
   $("#rmode").textContent = s ? MODES[s.mode] + " · " + s.reason : "";
-  $$("[data-act=toggle]").forEach(b => b.textContent = st?.state === "PLAYING" ? "❚❚" : "▶︎");
+  $$("[data-act=toggle]").forEach(b => b.textContent = playing() ? "❚❚" : "▶︎");
   if (seekTarget != null && Math.abs((st?.position || 0) - seekTarget) < 5) seekTarget = null;
   if (volTarget != null && Math.abs((st?.volume ?? -1) - volTarget) < .01) volTarget = null;
   const pos = curPos();
