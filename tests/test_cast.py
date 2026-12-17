@@ -343,7 +343,7 @@ def test_failed_autoplay_is_shown_until_the_user_acts(series):
             break
         time.sleep(0.02)
     m.get = lambda uuid: fake_cast(cast.APP_MEDIA_RECEIVER)
-    assert m.status("tv")["error"] == "не удалось запустить Dark · S01E02"
+    assert m.status("tv")["error"] == "не удалось запустить Dark · 2 серия"
     m.cancel_next("tv")
     assert m.status("tv")["error"] is None
 
@@ -410,5 +410,5 @@ def test_autoplay_that_yields_to_another_app_says_so(series):
         if "tv" in m.errors:
             break
         time.sleep(0.02)
-    assert m.errors["tv"] == "Dark · S01E02 не запущена: на телевизоре открыто YouTube"
+    assert m.errors["tv"] == "Dark · 2 серия не запущена: на телевизоре открыто YouTube"
     assert m.calls == []

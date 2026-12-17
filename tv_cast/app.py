@@ -84,7 +84,7 @@ async def library():
         "root": str(settings.media_dir),
         "items": [
             {"id": i.id, "title": i.title, "rel": i.rel, "size": i.size, "mtime": i.mtime,
-             "series": i.series, "season": i.season, "episode": i.episode,
+             "series": i.series, "show": i.show, "season": i.season, "episode": i.episode,
              "progress": seen.get(i.id, {})}
             for i in items
         ],

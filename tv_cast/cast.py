@@ -81,7 +81,7 @@ class _Listener(MediaStatusListener):
 
 def _episode_label(item: media.Item) -> str:
     if item.series:
-        return f"{item.series} · S{item.season:02d}E{item.episode:02d}"
+        return f"{item.series} · {media.episode_label(item)}"
     return item.title
 
 

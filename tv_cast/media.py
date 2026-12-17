@@ -87,56 +87,57 @@ class Item:
     series: str = ""
     season: int = 0
     episode: int = 0
+    # The show's folder, hashed: what makes episodes one show (series is only its name).
+    show: str = ""
 
     @property
     def title(self) -> str:
         return self.path.stem
 
 
-# "S01E04", "s1.e4", "S01x04", "1x04", and glued to a release tag: "WebRip720pS01x04".
-# Glued forms need a capital S and two digits, and x264/x265 is never an episode number,
-# so sequels like "Jaws2.x264" or "Pixels2x04" stay films.
-_NOT_CODEC = r"(?!26[45](?!\d))"
-_EPISODE = re.compile(
-    rf"(?:(?<![^\W_])[sS](?P<s1>\d{{1,2}})|(?<=[A-Za-z])S(?P<s2>\d{{2}}))"
-    rf"[ ._-]?[eExX]{_NOT_CODEC}(?P<e1>\d{{1,3}})(?!\d)"
-    rf"|(?<![^\W_])(?P<s3>\d{{1,2}})[xX]{_NOT_CODEC}(?P<e2>\d{{2,3}})(?!\d)")
-# Release tags that trail the show name: "The.Witcher.WebRip.720p.S01E04".
-_RELEASE_TAG = re.compile(
-    r"(?i)[\s\-_.\[(]*(?:web-?rip|web-?dl|bd-?rip|hd-?rip|hdtv|dvd-?rip|blu-?ray|\d{3,4}p"
-    r"|x26[45]|h\.?26[45]|hevc|rus|eng|\(?(?:19|20)\d\d\)?)[\s\-_.\])]*$")
+# Only used to name a show kept in a season folder: "Ведьмак/Season 1".
 _SEASON_DIR = re.compile(
     r"(?i)^(?:(?:season|сезон|s)[ ._-]*\d+|\d+[ ._-]*(?:сезон|season)|specials?)$")
 
 
-def _clean_name(raw: str) -> str:
-    name = spaced = raw.replace(".", " ").replace("_", " ")
-    while (stripped := _RELEASE_TAG.sub("", name)) != name:
-        name = stripped
-    glued = " " not in spaced.strip(" -") and name != spaced
-    name = name.strip(" -[(")
-    if glued:
-        # "TheWitcherWebRip720p" -> "The Witcher"; real names like "iZombie" have no tags glued.
-        name = re.sub(r"(?<=[a-zа-яё])(?=[A-ZА-ЯЁ])", " ", name)
-    return name
+# "S01E04", "s1 - e4", "1x04"; x264/x265 is a codec, not an episode.
+_EPISODE = re.compile(r"(?<![^\W_])[sS](\d{1,2})[ ._-]*[eE](\d{1,3})(?!\d)"
+                      r"|(?<![\d])(\d{1,2})[xX](?!26[45](?!\d))(\d{2,3})(?!\d)")
 
 
-def episode_info(rel: str) -> tuple[str, int, int] | None:
-    path = Path(rel)
-    m = _EPISODE.search(path.stem)
+def _episode_code(name: str) -> tuple[int, int] | None:
+    m = _EPISODE.search(name)
     if m is None:
         return None
-    season = int(m["s1"] or m["s2"] or m["s3"])
-    episode = int(m["e1"] or m["e2"])
-    name = _clean_name(path.stem[:m.start()])
-    if m["s3"] and not name and not path.parent.parts:
-        # A bare "10x10.2018.mkv" in the library root is a film title, not an episode.
-        return None
-    if not name:
-        # "Ведьмак/Season 1/S01E04.mkv": the show is named by its folder.
-        dirs = [d for d in path.parent.parts if not _SEASON_DIR.match(d)]
-        name = dirs[-1] if dirs else ""
-    return (name or "Без названия"), season, episode
+    return int(m[1] or m[3]), int(m[2] or m[4])
+
+
+def _natural(s: str) -> list:
+    # "E2" before "E10", whatever else the names hold.
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", s.lower())]
+
+
+def _folder_shows(items) -> None:
+    """A show is a folder with several videos, nothing more. Episodes are numbered by the
+    "S01E04" in their names when every file has one, else by their natural name order.
+    The library root and a folder with a single video hold films."""
+    folders: dict[Path, list[Item]] = {}
+    for i in items:
+        folders.setdefault(Path(i.rel).parent, []).append(i)
+    for folder, files in folders.items():
+        if folder == Path(".") or len(files) < 2:
+            continue
+        name = folder.name
+        if _SEASON_DIR.match(name) and len(folder.parts) > 1:
+            name = f"{folder.parent.name} · {name}"
+        show = hashlib.sha1(str(folder).encode()).hexdigest()[:16]
+        files = sorted(files, key=lambda i: _natural(i.path.name))
+        codes = [_episode_code(i.path.stem) for i in files]
+        # A partial or clashing set of codes can't order the folder; name order always can.
+        if None in codes or len(set(codes)) < len(codes):
+            codes = [(1, n) for n in range(1, len(files) + 1)]
+        for i, (season, episode) in zip(files, codes, strict=True):
+            i.series, i.season, i.episode, i.show = name, season, episode, show
 
 
 _library: dict[str, Item] = {}
@@ -155,9 +156,8 @@ def scan() -> list[Item]:
                 rel = str(p.relative_to(root))
                 st = p.stat()
                 item_id = hashlib.sha1(rel.encode()).hexdigest()[:16]
-                ep = episode_info(rel)
-                found[item_id] = Item(item_id, p, rel, st.st_size, st.st_mtime,
-                                      *(ep or ("", 0, 0)))
+                found[item_id] = Item(item_id, p, rel, st.st_size, st.st_mtime)
+    _folder_shows(found.values())
     global _library
     # Swapped whole: requests served from other threads must never see a half-built dict.
     _library = found
@@ -189,26 +189,20 @@ def _default_audio(p: Probe) -> Track | None:
     return next((a for a in p.audio if a.default), p.audio[0] if p.audio else None)
 
 
+def episode_label(item: Item) -> str:
+    """"4 серия", and "2 сезон, 4 серия" once the show has more than one season."""
+    seasons = {i.season for i in _library.values() if i.show == item.show}
+    return (f"{item.season} сезон, " if len(seasons) > 1 else "") + f"{item.episode} серия"
+
+
 def next_episode(item: Item) -> Item | None:
     if not item.series:
         return None
     if not _library:
         scan()
     later = [i for i in _library.values()
-             if i.series == item.series and (i.season, i.episode) > (item.season, item.episode)]
-    if not later:
-        return None
-    first = min((i.season, i.episode) for i in later)
-    copies = [i for i in later if (i.season, i.episode) == first]
-    # With a 720p and a 1080p copy, stay with the release being watched, else take the biggest.
-    return min(copies, key=lambda i: (_release(i) != _release(item), -i.size, i.rel))
-
-
-def _release(item: Item) -> tuple[str, str]:
-    """Folder and file name without the episode code: equal for episodes of one release."""
-    stem = item.path.stem
-    m = _EPISODE.search(stem)
-    return str(Path(item.rel).parent), (stem[:m.start()] + stem[m.end():]) if m else stem
+             if i.show == item.show and (i.season, i.episode) > (item.season, item.episode)]
+    return min(later, key=lambda i: (i.season, i.episode), default=None)
 
 
 def match_audio(prev: Probe, index: int | None, nxt: Probe) -> int | None:

@@ -16,12 +16,11 @@ def lib(tmp_path, monkeypatch):
     return root
 
 
-def item(root: Path, rel: str) -> media.Item:
+def item(root: Path, rel: str, series: str = "") -> media.Item:
     path = root / rel
     path.parent.mkdir(parents=True, exist_ok=True)
     path.touch()
-    ep = media.episode_info(rel)
-    return media.Item("id", path, rel, 0, 0.0, *(ep or ("", 0, 0)))
+    return media.Item("id", path, rel, 0, 0.0, series, 1 if series else 0, 1 if series else 0)
 
 
 def probe(**kw) -> media.Probe:
@@ -51,7 +50,7 @@ def test_folder_poster_counts_only_inside_the_films_own_folder(lib):
 
 
 def test_series_art_comes_from_the_show_folder_above_the_season(lib):
-    ep = item(lib, "Dark/Season 1/Dark.S01E02.mkv")
+    ep = item(lib, "Dark/Season 1/Dark.S01E02.mkv", series="Dark · Season 1")
     (lib / "Dark" / "poster.jpg").touch()
     assert posters.source(ep, probe(), series=True) == ("image", lib / "Dark" / "poster.jpg")
     # The episode itself gets its own frame, not the show's poster.

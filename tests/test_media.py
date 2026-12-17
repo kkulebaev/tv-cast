@@ -166,36 +166,6 @@ def test_bcp47(raw, code):
     assert media.bcp47(raw) == code
 
 
-@pytest.mark.parametrize(
-    ("rel", "expected"),
-    [
-        ("TheWitcherWebRip720pS01x04.mkv", ("The Witcher", 1, 4)),
-        ("The.Witcher.S02E10.1080p.WEB-DL.Rus.mkv", ("The Witcher", 2, 10)),
-        ("Dark - S03E08 [1080p].mkv", ("Dark", 3, 8)),
-        ("Friends 1x04.avi", ("Friends", 1, 4)),
-        ("Show/Show.s1.e4.mkv", ("Show", 1, 4)),
-        ("Ведьмак/Season 1/S01E04.mkv", ("Ведьмак", 1, 4)),
-        ("Ведьмак/Сезон 2/02x05.mkv", ("Ведьмак", 2, 5)),
-        ("S01E01.mkv", ("Без названия", 1, 1)),
-        ("Nevidimyi_gost`_2016_BDRip_by_Dalemake.avi", None),
-        ("Movie.1920x1080.mkv", None),
-        ("Film.x264.mkv", None),
-        ("Jaws2.x264.mkv", None),
-        ("Cars3.x265.mkv", None),
-        ("Rocky.2x264.mkv", None),
-        ("Pixels2x04.mkv", None),
-        ("10x10.2018.mkv", None),
-        ("Сериал/1 сезон/S01E02.mkv", ("Сериал", 1, 2)),
-        ("Show/Specials/S00E01.mkv", ("Show", 0, 1)),
-        ("The.Witcher.2019.S01E01.mkv", ("The Witcher", 1, 1)),
-        ("iZombie.S02E03.mkv", ("iZombie", 2, 3)),
-        ("Show_S01E01.mkv", ("Show", 1, 1)),
-    ],
-)
-def test_episode_info(rel, expected):
-    assert media.episode_info(rel) == expected
-
-
 def test_scan_finds_videos_recursively(tmp_path, monkeypatch):
     monkeypatch.setattr(media, "settings", replace(settings, media_dir=tmp_path))
     (tmp_path / "b").mkdir()
@@ -209,27 +179,64 @@ def test_scan_finds_videos_recursively(tmp_path, monkeypatch):
     assert (items[0].series, items[1].series) == ("", "")
 
 
-def test_scan_tags_episodes(tmp_path, monkeypatch):
+def test_a_folder_of_videos_is_a_show_whatever_the_names(tmp_path, monkeypatch):
     monkeypatch.setattr(media, "settings", replace(settings, media_dir=tmp_path))
-    (tmp_path / "Dark.S01E02.mkv").touch()
-    (ep,) = media.scan()
-    assert (ep.series, ep.season, ep.episode) == ("Dark", 1, 2)
+    for rel in ["Career/2016.05.07 - Fight.mkv", "Career/2015.04.04 - Fight.mkv",
+                "Anime/[Raws] Show - S1 - E10.mkv", "Anime/[Raws] Show - S1 - E2.mkv",
+                "Lone/Dark.S01E01.mkv", "Dark.S01E01.mkv", "Dark.S01E02.mkv"]:
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).touch()
+    got = {i.rel: (i.series, i.season, i.episode) for i in media.scan()}
+    assert got["Career/2015.04.04 - Fight.mkv"] == ("Career", 1, 1)
+    assert got["Career/2016.05.07 - Fight.mkv"] == ("Career", 1, 2)
+    # Numbers come from the names when every file has one.
+    assert got["Anime/[Raws] Show - S1 - E2.mkv"] == ("Anime", 1, 2)
+    assert got["Anime/[Raws] Show - S1 - E10.mkv"] == ("Anime", 1, 10)
+    # The root and a folder with one video hold films, episode codes or not.
+    assert got["Lone/Dark.S01E01.mkv"] == got["Dark.S01E01.mkv"] == ("", 0, 0)
 
 
-def test_next_episode_crosses_seasons_and_skips_copies(tmp_path, monkeypatch):
+def test_episode_numbers_fall_back_to_name_order(tmp_path, monkeypatch):
     monkeypatch.setattr(media, "settings", replace(settings, media_dir=tmp_path))
-    for name in ["Dark.S01E01.mkv", "Dark.S01E02.mkv", "Dark.S01E02.720p.mkv",
-                 "Dark.S02E01.mkv", "Other.S01E03.mkv", "Film.mkv"]:
-        (tmp_path / name).touch()
-    (tmp_path / "Dark.S01E01.720p.mkv").touch()
-    (tmp_path / "Dark.S01E02.720p.mkv").write_bytes(b"x")
+    for rel in ["W/S01E04 — Банкеты.mkv", "W/1x05 Bottled.mkv", "W/S02E01.mkv",
+                "Mixed/S01E07.mkv", "Mixed/Extra.mkv",
+                "Codec/Film2.x264.mkv", "Codec/Film10.x265.mkv"]:
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).touch()
     by_rel = {i.rel: i for i in media.scan()}
-    # Copies of one episode: stay with the release being watched.
-    assert media.next_episode(by_rel["Dark.S01E01.mkv"]).rel == "Dark.S01E02.mkv"
-    assert media.next_episode(by_rel["Dark.S01E01.720p.mkv"]).rel == "Dark.S01E02.720p.mkv"
-    assert media.next_episode(by_rel["Dark.S01E02.mkv"]).rel == "Dark.S02E01.mkv"
-    assert media.next_episode(by_rel["Dark.S02E01.mkv"]) is None
-    assert media.next_episode(by_rel["Film.mkv"]) is None
+    got = {rel: (i.season, i.episode) for rel, i in by_rel.items()}
+    assert got["W/S01E04 — Банкеты.mkv"] == (1, 4)
+    assert got["W/1x05 Bottled.mkv"] == (1, 5)
+    assert got["W/S02E01.mkv"] == (2, 1)
+    assert media.next_episode(by_rel["W/1x05 Bottled.mkv"]).rel == "W/S02E01.mkv"
+    # One file without a code: the whole folder goes by name order.
+    assert got["Mixed/Extra.mkv"] == (1, 1) and got["Mixed/S01E07.mkv"] == (1, 2)
+    assert got["Codec/Film2.x264.mkv"] == (1, 1) and got["Codec/Film10.x265.mkv"] == (1, 2)
+
+
+def test_season_folders_are_separate_shows_named_with_their_parent(tmp_path, monkeypatch):
+    monkeypatch.setattr(media, "settings", replace(settings, media_dir=tmp_path))
+    for rel in ["Dark/Season 1/a.mkv", "Dark/Season 1/b.mkv",
+                "Dark/Season 2/a.mkv", "Dark/Season 2/b.mkv"]:
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).touch()
+    by_rel = {i.rel: i for i in media.scan()}
+    assert by_rel["Dark/Season 1/a.mkv"].series == "Dark · Season 1"
+    assert by_rel["Dark/Season 1/a.mkv"].show != by_rel["Dark/Season 2/a.mkv"].show
+    assert media.next_episode(by_rel["Dark/Season 1/a.mkv"]).rel == "Dark/Season 1/b.mkv"
+    assert media.next_episode(by_rel["Dark/Season 1/b.mkv"]) is None
+
+
+def test_same_named_folders_in_different_places_stay_apart(tmp_path, monkeypatch):
+    monkeypatch.setattr(media, "settings", replace(settings, media_dir=tmp_path))
+    for rel in ["A/Dark/1.mkv", "A/Dark/2.mkv", "B/Dark/3.mkv", "B/Dark/4.mkv"]:
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).touch()
+    by_rel = {i.rel: i for i in media.scan()}
+    assert by_rel["A/Dark/1.mkv"].series == by_rel["B/Dark/3.mkv"].series == "Dark"
+    assert by_rel["A/Dark/1.mkv"].show != by_rel["B/Dark/3.mkv"].show
+    assert media.next_episode(by_rel["A/Dark/2.mkv"]) is None
+    assert media.next_episode(by_rel["B/Dark/3.mkv"]).rel == "B/Dark/4.mkv"
 
 
 def audio(*tracks):

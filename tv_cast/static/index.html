@@ -295,16 +295,17 @@ let seekTarget = null, seekAt = 0, volTarget = null, volAt = 0;
 let dragging = false, pendingSeek = null, seekTimer = null, lastErr = "", probeFor = null, probe = null;
 const ui = {layout: "grid", filter: "all", sort: "name", ...load("tvcast.ui", {})};
 const seasonOf = {};
-const pad = n => String(n).padStart(2, "0");
-const epCode = i => "S" + pad(i.season) + "E" + pad(i.episode);
+// "4 серия"; the season only matters when the show has several.
+const epCode = i => (new Set(episodesOf(i.show).map(e => e.season)).size > 1 ? i.season + " сезон, " : "") + i.episode + " серия";
 const byEpisode = (a, b) => a.season - b.season || a.episode - b.episode;
-const episodesOf = series => items.filter(i => i.series === series).sort(byEpisode);
+// show, not series: two folders with the same show name are separate shows.
+const episodesOf = show => items.filter(i => i.show === show).sort(byEpisode);
 // The first episode after this one; a second copy (720p next to 1080p) of the same one is skipped.
-const nextEpisode = i => i?.series ? episodesOf(i.series).find(e => byEpisode(e, i) > 0) || null : null;
+const nextEpisode = i => i?.series ? episodesOf(i.show).find(e => byEpisode(e, i) > 0) || null : null;
 const started = p => p.watched || p.pos;
 // The episode to continue with: the one after the furthest started or watched, or the first.
-const continueEpisode = series => {
-  const eps = episodesOf(series);
+const continueEpisode = show => {
+  const eps = episodesOf(show);
   const last = eps.findLastIndex(e => started(e.progress));
   if (last >= 0 && !eps[last].progress.watched) return eps[last];
   return eps.slice(last + 1).find(e => !e.progress.watched) || null;
@@ -468,8 +469,8 @@ function entries() {
   const groups = new Map(), out = [];
   for (const i of items) {
     if (!i.series) { out.push({kind: "movie", title: i.title, item: i, mtime: i.mtime}); continue; }
-    let g = groups.get(i.series);
-    if (!g) { g = {kind: "series", title: i.series, eps: [], mtime: 0}; groups.set(i.series, g); out.push(g); }
+    let g = groups.get(i.show);
+    if (!g) { g = {kind: "series", show: i.show, title: i.series, eps: [], mtime: 0}; groups.set(i.show, g); out.push(g); }
     g.eps.push(i);
     g.mtime = Math.max(g.mtime, i.mtime);
   }
@@ -492,7 +493,7 @@ function continueList() {
       const p = e.item.progress;
       if (p.pos && !p.watched) out.push({item: e.item, at: p.at || 0});
     } else if (e.eps.some(i => started(i.progress))) {
-      const c = continueEpisode(e.title);
+      const c = continueEpisode(e.show);
       if (c) out.push({item: c, at: Math.max(...e.eps.map(i => i.progress.at || 0))});
     }
   }
@@ -518,7 +519,7 @@ function libCard(e) {
   const seasons = new Set(e.eps.map(i => i.season)).size;
   const sub = (seasons > 1 ? seasons + " сез. · " : "") + e.eps.length + " сер." +
     (watched ? " · просмотрено " + watched + "/" + e.eps.length : "");
-  return '<div class="card" data-series="' + esc(e.title) + '">' +
+  return '<div class="card" data-series="' + e.show + '">' +
     pic(poster(e.eps[0], true), {done: watched === e.eps.length, frac: watched < e.eps.length ? watched / e.eps.length : 0}) +
     '<div><div class="t">' + esc(e.title) + '</div><div class="m">' + sub + "</div></div></div>";
 }
@@ -541,31 +542,31 @@ $("#q").oninput = () => renderHome();
 $("#sort").onchange = e => { ui.sort = e.target.value; store("tvcast.ui", ui); renderHome(); };
 $("#layout").onclick = () => { ui.layout = ui.layout === "grid" ? "list" : "grid"; store("tvcast.ui", ui); renderHome(); };
 
-function renderSeries(name) {
-  const eps = episodesOf(name);
+function renderSeries(show) {
+  const eps = episodesOf(show);
   const head = '<button class="back" data-close>← Библиотека</button>';
   if (!eps.length) { $("#series").innerHTML = head + '<div class="empty">Сериал не найден.</div>'; return; }
   const seasons = [...new Set(eps.map(e => e.season))];
-  const cont = continueEpisode(name);
-  if (!seasons.includes(seasonOf[name])) seasonOf[name] = cont?.season ?? seasons[0];
+  const cont = continueEpisode(show);
+  if (!seasons.includes(seasonOf[show])) seasonOf[show] = cont?.season ?? seasons[0];
   const watched = eps.filter(e => e.progress.watched).length;
   const any = eps.some(e => started(e.progress));
   const action = cont
-    ? '<button class="primary" data-play="' + cont.id + '">▶︎ ' + (any ? "Продолжить " : "Смотреть ") + epCode(cont) +
-      (cont.progress.pos ? " с " + fmt(cont.progress.pos) : "") + "</button>" +
+    ? '<button class="primary" data-play="' + cont.id + '">▶︎ ' + (any ? "Продолжить: " : "Смотреть: ") + epCode(cont) +
+      (cont.progress.pos ? ", с " + fmt(cont.progress.pos) : "") + "</button>" +
       '<button data-info="' + cont.id + '">Звук и субтитры</button>'
     : '<span class="meta">Все серии просмотрены</span>';
   const tabs = seasons.length > 1 ? '<div class="tabs">' + seasons.map(s =>
-    '<button data-season="' + s + '" class="' + (s === seasonOf[name] ? "on" : "") + '">Сезон ' + s + "</button>").join("") + "</div>" : "";
-  const rows = eps.filter(e => e.season === seasonOf[name]).map(e => {
+    '<button data-season="' + s + '" class="' + (s === seasonOf[show] ? "on" : "") + '">Сезон ' + s + "</button>").join("") + "</div>" : "";
+  const rows = eps.filter(e => e.season === seasonOf[show]).map(e => {
     const p = e.progress;
     const sub = p.watched ? "просмотрено" : p.pos ? leftText(p) : p.duration ? fmt(p.duration) : gb(e.size);
     return '<li data-item="' + e.id + '">' + pic(poster(e), {done: p.watched, frac: frac(p)}) +
-      '<div class="info"><div class="t">' + epCode(e) + (cont?.id === e.id ? ' <span class="badge b-direct">дальше</span>' : "") +
+      '<div class="info"><div class="t">' + e.episode + " серия" + (cont?.id === e.id ? ' <span class="badge b-direct">дальше</span>' : "") +
       '</div><div class="m">' + esc(e.rel.split("/").pop()) + '</div><div class="m">' + sub + "</div></div></li>";
   }).join("");
   $("#series").innerHTML = head + '<div class="shead">' + pic(poster(eps[0], true)) +
-    "<div><h2>" + esc(name) + '</h2><div class="meta">' + (seasons.length > 1 ? seasons.length + " сез. · " : "") +
+    "<div><h2>" + esc(eps[0].series) + '</h2><div class="meta">' + (seasons.length > 1 ? seasons.length + " сез. · " : "") +
     eps.length + " сер. · просмотрено " + watched + "/" + eps.length + '</div><div class="actions">' + action + "</div></div></div>" +
     tabs + '<ul class="eps">' + rows + "</ul>";
 }
@@ -671,7 +672,7 @@ async function playSelected(start) { if (await startPlay(selected.id, start, cho
 // A new episode goes on with the dub and subtitles of the latest earlier one played from here.
 function inheritedTracks(i) {
   if (!i.series) return {};
-  const before = episodesOf(i.series).filter(e => byEpisode(e, i) < 0).reverse();
+  const before = episodesOf(i.show).filter(e => byEpisode(e, i) < 0).reverse();
   for (const e of before) { const t = savedTracks(e.id); if (t) return {...t, like: e.id}; }
   return {};
 }

@@ -88,9 +88,11 @@ def test_stream_answers_422_when_probe_fails(monkeypatch):
 def test_library_and_progress_api(monkeypatch, tmp_path):
     monkeypatch.setattr(media, "settings", replace(settings, media_dir=tmp_path))
     monkeypatch.setattr(app, "settings", replace(settings, media_dir=tmp_path))
-    (tmp_path / "Dark.S01E02.mkv").touch()
+    (tmp_path / "Dark").mkdir()
+    for name in ("1.mkv", "2.mkv"):
+        (tmp_path / "Dark" / name).touch()
     client = TestClient(app.app)
-    (item,) = client.get("/api/library").json()["items"]
+    _, item = client.get("/api/library").json()["items"]
     assert (item["series"], item["season"], item["episode"], item["progress"]) == ("Dark", 1, 2, {})
 
 
@@ -100,7 +102,7 @@ def test_library_and_progress_api(monkeypatch, tmp_path):
     assert post(pos=754).json()["pos"] == 754
     assert post(watched=True).json()["watched"] is True
     assert progress.store.path.exists()
-    (item,) = client.get("/api/library").json()["items"]
+    _, item = client.get("/api/library").json()["items"]
     assert item["progress"]["watched"] is True
     assert client.post("/api/progress", json={"item": "nope", "pos": 100}).status_code == 404
     # JSON clients can't send inf, but Python's parser accepts a bare Infinity token.
@@ -117,8 +119,9 @@ def test_library_and_progress_api(monkeypatch, tmp_path):
 def test_play_matches_tracks_picked_in_another_episode(monkeypatch, tmp_path):
     monkeypatch.setattr(media, "settings", replace(settings, media_dir=tmp_path))
     monkeypatch.setattr(app, "settings", replace(settings, media_dir=tmp_path))
+    (tmp_path / "Dark").mkdir()
     for name in ("Dark.S01E01.mkv", "Dark.S01E02.mkv"):
-        (tmp_path / name).touch()
+        (tmp_path / "Dark" / name).touch()
     client = TestClient(app.app)
     ids = {i["episode"]: i["id"] for i in client.get("/api/library").json()["items"]}
     monkeypatch.setattr(media, "probe", lambda item: item.id)
