@@ -16,8 +16,9 @@ from dataclasses import dataclass, field
 from urllib.parse import urljoin
 
 from . import live, media, progress
-from .cast import AUTOPLAY_DELAY, NextUp, episode_label, local_ip_for, next_for
+from .cast import local_ip_for
 from .config import settings
+from .playback import NextUp, PlaybackManager
 
 log = logging.getLogger("tvcast.dlna")
 AVT = "urn:schemas-upnp-org:service:AVTransport:1"
@@ -67,7 +68,7 @@ class Session:
     sent_at: float = 0.0
     error: str | None = None
     started_at: float = field(default_factory=time.time)
-    # Read by cast.next_for, which matches it in the next episode; DLNA has no subtitles.
+    # Read by playback.next_for, which matches it in the next episode; DLNA has no subtitles.
     sub_key: str | None = None
     # In the film URL. SaluteTV fetches the URLs it was given before again after a seek, and
     # each such request would take over the TV's one ffmpeg from the current position.
@@ -154,19 +155,11 @@ def didl(title: str, url: str, mime: str = "application/vnd.apple.mpegurl") -> s
             f"{html.escape(url)}</res></item></DIDL-Lite>")
 
 
-class DlnaManager:
+class DlnaManager(PlaybackManager[Session]):
     def __init__(self, lan_ip: Callable[[], str | None]):
+        super().__init__()
         self._lan_ip = lan_ip
-        self._lock = threading.Lock()
-        self._stopping = threading.Event()
         self.renderers: dict[str, Renderer] = {}
-        self.sessions: dict[str, Session] = {}
-        self.errors: dict[str, str] = {}
-        self.pending: dict[str, NextUp] = {}
-        # The episode that just ended, so "next" still works once its session is gone.
-        self.finished: dict[str, Session] = {}
-        self._gen: dict[str, int] = {}
-        self._play_locks: dict[str, threading.Lock] = {}
         self._searched_at = -REDISCOVER_EVERY
 
     def start(self):
@@ -233,26 +226,11 @@ class DlnaManager:
         with self._lock:
             return any(s.key == key for s in self.sessions.values())
 
-    def _bump(self, device: str) -> int:
-        """Marks a user action; a queued episode or a launch under way for an older generation
-        gives up instead of overriding it."""
-        with self._lock:
-            gen = self._gen[device] = self._gen.get(device, 0) + 1
-            self.errors.pop(device, None)
-            up = self.pending.pop(device, None)
-        if up and up.timer:
-            up.timer.cancel()
-        return gen
-
-    def _play_lock(self, device: str) -> threading.Lock:
-        with self._lock:
-            return self._play_locks.setdefault(device, threading.Lock())
-
     def _replace(self, device: str, session: Session, gen: int) -> bool:
         """Stores the session unless the user acted since gen; what it replaces is saved and
         released."""
         with self._lock:
-            if self._gen.get(device, 0) != gen:
+            if self._generation(device) != gen:
                 return False
             old = self.sessions.get(device)
             self.sessions[device] = session
@@ -304,7 +282,7 @@ class DlnaManager:
             stream = live.Stream(channel, quality, start)
             try:
                 stream.start()
-                ready = stream.wait_ready(lambda: self._gen.get(device, 0) != gen)
+                ready = stream.wait_ready(lambda: self._generation(device) != gen)
             except Exception:
                 stream.stop()
                 raise
@@ -447,7 +425,7 @@ class DlnaManager:
                 return
             del self.sessions[device]
             self.finished[device] = s
-            gen = self._gen.get(device, 0)
+            gen = self._generation(device)
         try:
             progress.store.update(s.item_id, s.duration, s.duration)
             progress.store.flush()
@@ -457,42 +435,8 @@ class DlnaManager:
             # Probing the next file takes a while; the watch loop has other TVs to look at.
             threading.Thread(target=self.queue_next, args=(device, s, gen), daemon=True).start()
 
-    def queue_next(self, device: str, s: Session, gen: int, delay: float = AUTOPLAY_DELAY):
-        try:
-            up = next_for(s, gen)
-        except Exception:
-            log.exception("could not prepare the episode after %s", s.title)
-            self._fail(device, gen, "не удалось прочитать следующую серию")
-            return
-        if up is None:
-            return
-        up.at = time.time() + delay
-        up.timer = threading.Timer(delay, self._start_next, (device, up))
-        up.timer.daemon = True
-        with self._lock:
-            if self._gen.get(device, 0) != gen:
-                return
-            old = self.pending.pop(device, None)
-            self.pending[device] = up
-        if old and old.timer:
-            old.timer.cancel()
-        up.timer.start()
-
-    def _start_next(self, device: str, up: NextUp):
-        with self._lock:
-            if self.pending.get(device) is not up:
-                return
-            del self.pending[device]
-        try:
-            self.play(device, up.item, up.audio_index, 0.0, up.force_transcode, gen=up.gen)
-        except Exception:
-            log.exception("could not start %s", up.item.rel)
-            self._fail(device, up.gen, f"не удалось запустить {episode_label(up.item)}")
-
-    def _fail(self, device: str, gen: int, message: str):
-        with self._lock:
-            if self._gen.get(device, 0) == gen:
-                self.errors[device] = message
+    def _launch(self, device: str, up: NextUp, gen: int):
+        self.play(device, up.item, up.audio_index, 0.0, up.force_transcode, gen=gen)
 
     def _transport_state(self, renderer: Renderer) -> str | None:
         try:
@@ -522,24 +466,7 @@ class DlnaManager:
                     self.play(device, item, s.audio_index, max(0.0, float(value or 0)),
                               s.force_transcode)
             case "next":
-                with self._lock:
-                    up = self.pending.get(device)
-                base = s or self.finished.get(device)
-                if up is None and base is not None and base.item_id:
-                    try:
-                        up = next_for(base)
-                    except Exception as e:
-                        raise RuntimeError("не удалось прочитать следующую серию") from e
-                if up is not None:
-                    gen = self._bump(device)
-                    try:
-                        self.play(device, up.item, up.audio_index, 0.0, up.force_transcode,
-                                  gen=gen)
-                    except (KeyError, RuntimeError):
-                        raise
-                    except Exception as e:
-                        raise RuntimeError(
-                            f"не удалось запустить {episode_label(up.item)}") from e
+                self._play_next(device, s)
             case "cancel_next":
                 self._bump(device)
             case "volume" if renderer.rc:
@@ -578,18 +505,8 @@ class DlnaManager:
         state = self._transport_state(renderer)
         if s and s.item_id and state in ("PLAYING", "PAUSED_PLAYBACK"):
             self._position(renderer, s)
-        up = self.pending.get(device)
-        after = None if s else self.finished.get(device)
         return {
-            "error": self.errors.get(device),
-            "after": after.item_id if after else None,
-            "next_up": None if up is None else {
-                "item_id": up.item.id,
-                "series": up.item.series,
-                "season": up.item.season,
-                "episode": up.item.episode,
-                "in": max(0.0, up.at - time.time()),
-            },
+            **self._next_status(device, s),
             "app": None,
             "state": STATES.get(state or "", "UNKNOWN"),
             "idle_reason": None,

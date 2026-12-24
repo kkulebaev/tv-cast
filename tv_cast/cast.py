@@ -18,10 +18,9 @@ from pychromecast.error import PyChromecastError
 
 from . import live, media, progress
 from .config import settings
+from .playback import NextUp, PlaybackManager, episode_label
 
 log = logging.getLogger("tvcast.cast")
-# Long enough to reach the remote and cancel, short enough not to wait through an idle screen.
-AUTOPLAY_DELAY = 10.0
 # A load that hasn't started playing by then is stuck: the receiver sometimes sits on BUFFERING
 # for minutes with its socket buffer full, while the same URL loaded again starts at once.
 STALL_LIMIT = 25.0
@@ -64,18 +63,6 @@ class Session:
     recoveries: int = 0
 
 
-@dataclass
-class NextUp:
-    item: media.Item
-    audio_index: int | None
-    sub_key: str | None
-    force_transcode: bool
-    at: float
-    # The device generation the episode was queued in; see CastManager._bump.
-    gen: int = 0
-    timer: threading.Timer | None = None
-
-
 class _Listener(MediaStatusListener):
     def __init__(self, manager: "CastManager", uuid: str):
         self.manager, self.uuid = manager, uuid
@@ -101,29 +88,6 @@ class _Listener(MediaStatusListener):
         log.warning("load failed on %s: %s", self.uuid, error_code)
 
 
-def next_for(session, gen: int = 0) -> NextUp | None:
-    """The episode after the session's one, with its audio and subtitles matched to it."""
-    item = media.get(session.item_id)
-    nxt = media.next_episode(item) if item else None
-    if nxt is None:
-        return None
-    prev, probe = media.probe(item), media.probe(nxt)
-    return NextUp(
-        item=nxt,
-        audio_index=media.match_audio(prev, session.audio_index, probe),
-        sub_key=media.match_sub(prev, session.sub_key, probe),
-        force_transcode=session.force_transcode,
-        at=time.time(),
-        gen=gen,
-    )
-
-
-def episode_label(item: media.Item) -> str:
-    if item.series:
-        return f"{item.series} · {media.episode_label(item)}"
-    return item.title
-
-
 def local_ip_for(host: str) -> str:
     # The default route goes through the VPN tunnel; asking the kernel for the route to
     # the TV itself yields the LAN address the TV can actually reach.
@@ -143,20 +107,11 @@ def lan_ip() -> str | None:
     return None
 
 
-class CastManager:
+class CastManager(PlaybackManager[Session]):
     def __init__(self):
+        super().__init__()
         self._casts: dict[str, pychromecast.Chromecast] = {}
-        self._lock = threading.Lock()
         self._browser = None
-        self._stopping = threading.Event()
-        self.sessions: dict[str, Session] = {}
-        self.pending: dict[str, NextUp] = {}
-        self._gen: dict[str, int] = {}
-        self._play_locks: dict[str, threading.Lock] = {}
-        # Why the last autoplay didn't start; shown in the player until the user acts.
-        self.errors: dict[str, str] = {}
-        # The episode that just ended, so "next" still works once its session is gone.
-        self.finished: dict[str, Session] = {}
         self.lives: dict[str, live.Stream] = {}
 
     def start(self):
@@ -210,7 +165,7 @@ class CastManager:
             return
         session.retried = True
         with self._lock:
-            gen = self._gen.get(uuid, 0)
+            gen = self._generation(uuid)
         log.warning("%s stuck buffering on %s for %.0f s; loading it again", session.title, uuid,
                     time.time() - session.buffering_at)
         # Off the tracker thread: a load blocks for up to 20 s while positions wait to be saved.
@@ -265,7 +220,7 @@ class CastManager:
             if streak >= RECOVER_TRIES:
                 return False
             session.recovering = True
-            gen = self._gen.get(uuid, 0)
+            gen = self._generation(uuid)
         log.warning("%s lost its stream on %s at %.0f s; resuming", session.title, uuid,
                     session.last_pos)
         # Called from the socket thread and from a web request; a load would block either.
@@ -374,23 +329,6 @@ class CastManager:
         except Exception:
             log.exception("could not mark %s watched", session.item_id)
 
-    def _bump(self, uuid: str) -> int:
-        """Marks a user action on the device (play, stop, cancel) and drops a queued episode.
-
-        Autoplay works from the generation it was queued in, so a countdown or a launch already
-        under way gives up instead of overriding what the user just did."""
-        with self._lock:
-            gen = self._gen[uuid] = self._gen.get(uuid, 0) + 1
-            up = self.pending.pop(uuid, None)
-            self.errors.pop(uuid, None)
-        if up and up.timer:
-            up.timer.cancel()
-        return gen
-
-    def _play_lock(self, uuid: str) -> threading.Lock:
-        with self._lock:
-            return self._play_locks.setdefault(uuid, threading.Lock())
-
     def on_finished(self, uuid: str, session: Session, current_time: float | None = None):
         if session.channel:
             return
@@ -405,61 +343,21 @@ class CastManager:
         self.finish(session)
         if settings.autoplay:
             with self._lock:
-                gen = self._gen.get(uuid, 0)
+                gen = self._generation(uuid)
             # Runs on pychromecast's socket thread, and queueing probes the next file.
             threading.Thread(target=self.queue_next, args=(uuid, session, gen),
                              daemon=True).start()
 
-    def next_for(self, session: Session, gen: int = 0) -> NextUp | None:
-        return next_for(session, gen)
-
-    def queue_next(self, uuid: str, session: Session, gen: int, delay: float = AUTOPLAY_DELAY):
-        try:
-            up = self.next_for(session, gen)
-        except Exception:
-            log.exception("could not prepare the episode after %s", session.title)
-            self._fail(uuid, gen, "не удалось прочитать следующую серию")
-            return
-        if up is None:
-            return
-        up.at = time.time() + delay
-        up.timer = threading.Timer(delay, self._start_next, (uuid, up))
-        up.timer.daemon = True
+    def _blocked(self, device: str, up: NextUp) -> str | None:
+        if not self._other_app(device):
+            return None
         with self._lock:
-            # Probing took a while; if the user played or stopped something meanwhile, the
-            # episode that ended is no longer what the TV is about.
-            if self._gen.get(uuid, 0) != gen:
-                return
-            old = self.pending.pop(uuid, None)
-            self.pending[uuid] = up
-        if old and old.timer:
-            old.timer.cancel()
-        up.timer.start()
+            app = self._casts[device].app_display_name
+        return (f"{episode_label(up.item)} не запущена: на телевизоре "
+                f"открыто {app or 'другое приложение'}")
 
-    def _start_next(self, uuid: str, up: NextUp):
-        with self._lock:
-            if self.pending.get(uuid) is not up:
-                return
-            del self.pending[uuid]
-            gen = up.gen
-            cast = self._casts.get(uuid)
-        if cast is not None and cast.app_id not in (None, APP_MEDIA_RECEIVER):
-            log.info("not starting %s: %s is open on the TV", up.item.rel, cast.app_display_name)
-            self._fail(uuid, gen, f"{episode_label(up.item)} не запущена: на телевизоре "
-                                  f"открыто {cast.app_display_name or 'другое приложение'}")
-            return
-        try:
-            self.play(uuid, up.item, up.audio_index, up.sub_key, 0.0, up.force_transcode,
-                      gen=gen)
-        except Exception:
-            log.exception("could not start %s", up.item.rel)
-            self._fail(uuid, gen, f"не удалось запустить {episode_label(up.item)}")
-
-    def _fail(self, uuid: str, gen: int, message: str):
-        with self._lock:
-            # A user action since then has made the failure irrelevant.
-            if self._gen.get(uuid, 0) == gen:
-                self.errors[uuid] = message
+    def _launch(self, device: str, up: NextUp, gen: int):
+        self.play(device, up.item, up.audio_index, up.sub_key, 0.0, up.force_transcode, gen=gen)
 
     def cancel_next(self, uuid: str):
         self._bump(uuid)
@@ -551,7 +449,6 @@ class CastManager:
         passes the generation it was queued in and gives up (None) if the user acted since."""
         if gen is None:
             gen = self._bump(uuid)
-        # One load at a time per TV, so an autoplay launch and a click can't interleave.
         with self._play_lock(uuid):
             return self._play(uuid, item, audio_index, sub_key, start, force_transcode, gen)
 
@@ -592,7 +489,7 @@ class CastManager:
             duration=probe.duration, url=url, offset=offset, last_pos=offset + current_time,
         )
         with self._lock:
-            if self._gen.get(uuid, 0) != gen:
+            if self._generation(uuid) != gen:
                 log.info("not starting %s: superseded on %s", item.rel, uuid)
                 return None
             self.sessions[uuid] = session
@@ -615,19 +512,19 @@ class CastManager:
         mc.block_until_active(timeout=20)
         return session
 
-    def play_live(self, uuid: str, channel: str, quality: str = "best",
+    def play_live(self, device: str, channel: str, quality: str = "best",
                   start: int = 0) -> Session | None:
         """Waits for the first segments before casting, so it can take tens of seconds; a play
         or stop meanwhile cancels it (None)."""
-        gen = self._bump(uuid)
-        with self._play_lock(uuid):
-            cast = self.get(uuid)
-            if uuid in self.sessions:
-                self.save(uuid)
+        gen = self._bump(device)
+        with self._play_lock(device):
+            cast = self.get(device)
+            if device in self.sessions:
+                self.save(device)
             stream = live.Stream(channel, quality, start)
             try:
                 stream.start()
-                ready = stream.wait_ready(lambda: self._gen.get(uuid, 0) != gen)
+                ready = stream.wait_ready(lambda: self._generation(device) != gen)
             except Exception:
                 stream.stop()
                 raise
@@ -642,21 +539,21 @@ class CastManager:
             )
             with self._lock:
                 old = None
-                if ready and self._gen.get(uuid, 0) == gen:
-                    old = self.lives.pop(uuid, None)
-                    self.lives[uuid] = stream
-                    self.sessions[uuid] = session
-                    self.finished.pop(uuid, None)
-                    self.errors.pop(uuid, None)
+                if ready and self._generation(device) == gen:
+                    old = self.lives.pop(device, None)
+                    self.lives[device] = stream
+                    self.sessions[device] = session
+                    self.finished.pop(device, None)
+                    self.errors.pop(device, None)
                 else:
                     ready = False
             if not ready:
-                log.info("not starting twitch.tv/%s: superseded on %s", channel, uuid)
+                log.info("not starting twitch.tv/%s: superseded on %s", channel, device)
                 stream.stop()
                 return None
             if old:
                 old.stop()
-            log.info("live twitch.tv/%s (%s) on %s: %s", channel, quality, uuid, url)
+            log.info("live twitch.tv/%s (%s) on %s: %s", channel, quality, device, url)
             mc = cast.media_controller
             mc.play_media(
                 url, "application/x-mpegURL",
@@ -668,9 +565,9 @@ class CastManager:
             mc.block_until_active(timeout=20)
             return session
 
-    def control(self, uuid: str, action: str, value: float | None = None):
+    def control(self, device: str, action: str, value: float | None = None):
         try:
-            return self._control(uuid, action, value)
+            return self._control(device, action, value)
         except PyChromecastError as e:
             # A receiver busy buffering a stream can leave a command unanswered for good.
             raise RuntimeError("телевизор не ответил на команду, попробуйте ещё раз") from e
@@ -711,28 +608,7 @@ class CastManager:
                         session.last_pos = target
                     mc.seek(target)
             case "next":
-                with self._lock:
-                    up = self.pending.get(uuid)
-                # Right after an episode ends its session is gone, but "next" still means
-                # the one after it, even while autoplay is still probing.
-                base = session or self.finished.get(uuid)
-                if up is None and base is not None:
-                    try:
-                        up = self.next_for(base)
-                    except Exception as e:
-                        raise RuntimeError("не удалось прочитать следующую серию") from e
-                if up is not None:
-                    # A user action: a countdown or an autoplay still being prepared stands down.
-                    # The generation stays local: the timer thread may hold the same NextUp.
-                    gen = self._bump(uuid)
-                    try:
-                        self.play(uuid, up.item, up.audio_index, up.sub_key, 0.0,
-                                  up.force_transcode, gen=gen)
-                    except (KeyError, RuntimeError):
-                        raise
-                    except Exception as e:
-                        raise RuntimeError(
-                            f"не удалось запустить {episode_label(up.item)}") from e
+                self._play_next(uuid, session)
             case "cancel_next":
                 self.cancel_next(uuid)
             case "volume":
@@ -742,30 +618,19 @@ class CastManager:
             case _:
                 raise ValueError(action)
 
-    def status(self, uuid: str) -> dict:
-        cast = self.get(uuid)
+    def status(self, device: str) -> dict:
+        cast = self.get(device)
         ms = cast.media_controller.status
-        session = self.sessions.get(uuid)
+        session = self.sessions.get(device)
         # Another app opened on the TV; the grace period covers our own receiver still launching.
         if (session and cast.app_id not in (None, APP_MEDIA_RECEIVER)
                 and time.time() - session.started_at > 30):
-            self.end_session(uuid, session)
+            self.end_session(device, session)
             session = None
         offset = session.offset if session else 0.0
         duration = session.duration if session else (ms.duration or 0)
-        up = self.pending.get(uuid)
-        after = None if session else self.finished.get(uuid)
         return {
-            "error": self.errors.get(uuid),
-            # What just ended, so the player can still offer the episode after it.
-            "after": after.item_id if after else None,
-            "next_up": None if up is None else {
-                "item_id": up.item.id,
-                "series": up.item.series,
-                "season": up.item.season,
-                "episode": up.item.episode,
-                "in": max(0.0, up.at - time.time()),
-            },
+            **self._next_status(device, session),
             "app": cast.app_display_name,
             "state": ms.player_state,
             "idle_reason": ms.idle_reason,

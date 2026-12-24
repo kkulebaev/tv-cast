@@ -1,10 +1,11 @@
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
-from tv_cast import app, dlna, live, media, progress
+from tv_cast import app, dlna, live, media, playback, progress
 
 LOCATION = "http://192.168.3.35:38237/upnp/dev/93f9/desc"
 DESC = """<?xml version="1.0"?><root><device>
@@ -221,3 +222,26 @@ def test_a_replaced_film_stream_is_refused(monkeypatch, film):
     client = TestClient(app.app)
     assert client.get("/stream/abc.ts?key=old").status_code == 404
     assert client.head("/stream/abc.ts?key=now").headers["content-type"] == "video/mpeg"
+
+
+def _queued(monkeypatch, delay):
+    m, calls, started = dlna.DlnaManager(lambda: None), [], threading.Event()
+    monkeypatch.setattr(playback, "next_for", lambda s, gen=0: playback.NextUp(
+        item=FILM, audio_index=3, sub_key="e4", force_transcode=True, at=0.0, gen=gen))
+    monkeypatch.setattr(m, "play", lambda *a, **kw: (calls.append((a, kw)), started.set()))
+    m.queue_next("dlna:tv", SimpleNamespace(title="E01", item_id="1"), 0, delay=delay)
+    return m, calls, started
+
+
+def test_autoplay_starts_the_next_episode_without_subtitles(monkeypatch):
+    m, calls, started = _queued(monkeypatch, 0.01)
+    assert started.wait(2)
+    assert calls == [(("dlna:tv", FILM, 3, 0.0, True), {"gen": 0})]
+    assert m.pending == {}
+
+
+def test_a_user_action_cancels_the_queued_episode(monkeypatch):
+    m, calls, started = _queued(monkeypatch, 0.1)
+    m._bump("dlna:tv")
+    assert not started.wait(0.3)
+    assert calls == [] and m.pending == {}
