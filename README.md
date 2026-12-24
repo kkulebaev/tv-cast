@@ -119,6 +119,7 @@ uv run tvcast twitch "https://www.twitch.tv/videos/2960360634?t=1h2m3s"   # за
 ```sh
 uv run pytest
 uv run ruff check .
+uv run pyright
 ```
 
 ## Ограничения
