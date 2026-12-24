@@ -21,7 +21,7 @@
 
 - Linux, Python 3.12+
 - [uv](https://docs.astral.sh/uv/)
-- `ffmpeg` 6.1 или новее и `ffprobe` в `PATH`
+- `ffmpeg` 6.1 или новее и `ffprobe` в `PATH`. С версией 8.0 пересобранный фильм стартует секунд на 10 дольше: в ней не работает `-readrate_initial_burst`
 - Свободное место на диске под фильм, который идёт на телевизоре (см. «Как отдаётся файл»)
 - Для Twitch: [streamlink](https://streamlink.github.io/) в `PATH`
 - Для аппаратного перекодирования: GPU с поддержкой VAAPI (AMD или Intel) и драйверы Mesa

@@ -148,7 +148,8 @@ def test_long_film_starts_before_it_is_fully_written(tmp_path):
         relay.start()
         assert relay.wait_ready()
         assert relay.alive and hls.ENDLIST not in (relay.text(hls.PLAYLIST) or "")
-        deadline = time.monotonic() + 10
+        # ffmpeg 8.0 skips the burst and takes 13 s for this; others are there at once.
+        deadline = time.monotonic() + 25
         while not relay.covers(30):
             assert time.monotonic() < deadline
             time.sleep(0.05)
