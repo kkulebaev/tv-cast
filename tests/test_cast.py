@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tv_cast import cast, media, progress
+from tv_cast import cast, hls, media, progress
 
 
 def manager_with_session(url="http://pc/stream/1.mp4?start=0"):
@@ -477,9 +477,6 @@ def test_position_does_not_run_on_while_the_tv_is_away():
     assert progress.store.get("1") == {}
 
 
-PATH = "/stream/1.mp4?start=0"
-
-
 @pytest.fixture
 def watching(series):
     """The film has played for a while; a load made by a recovery starts playing at once."""
@@ -500,27 +497,19 @@ def watching(series):
     return m, listener, s, tv
 
 
-def test_stream_asked_for_again_is_resumed_from_the_last_position(watching):
-    m, _, _, _ = watching
-    assert m.reopened("127.0.0.1", PATH)
-    assert m.started.wait(2)
-    # The receiver may retry the dead URL while the film is being loaded again.
-    m.reopened("127.0.0.1", PATH)
-    time.sleep(0.05)
-    assert m.calls == [("1", 2, "e4", 1200.0, 0)]
-
-
 def test_player_error_mid_film_resumes_it(watching):
     m, listener, _, _ = watching
     listener.new_media_status(status("IDLE", "ERROR"))
+    listener.new_media_status(status("IDLE", "ERROR"))
     assert m.started.wait(2)
+    time.sleep(0.05)
     assert m.calls == [("1", 2, "e4", 1200.0, 0)]
 
 
 def test_resume_waits_for_the_tv_to_come_back(watching):
     m, _, _, tv = watching
     tv.socket_client.is_connected = False
-    assert m.reopened("127.0.0.1", PATH)
+    m.on_error("tv", m.sessions["tv"].url)
     assert not m.started.wait(0.3)
     tv.socket_client.is_connected = True
     assert m.started.wait(2)
@@ -538,28 +527,27 @@ def test_failed_resume_is_tried_again(watching):
         return play(*args, **kw)
 
     m.play = flaky
-    assert m.reopened("127.0.0.1", PATH)
+    m.on_error("tv", m.sessions["tv"].url)
     assert m.started.wait(2)
     assert len(attempts) == 2
 
 
 @pytest.mark.parametrize("change", [
-    {"playing_at": None},  # the receiver opens a stream twice while loading it
+    {"playing_at": None},  # a file the TV can't open
     {"paused": True},
     {"recoveries": cast.RECOVER_TRIES, "offset": 1190.0},  # stuck on the same spot
 ])
-def test_stream_is_served_when_there_is_nothing_to_resume(watching, change):
+def test_error_with_nothing_to_resume_is_left_alone(watching, change):
     m, _, s, _ = watching
     for name, value in change.items():
         setattr(s, name, value)
-    assert not m.reopened("127.0.0.1", PATH)
+    m.on_error("tv", s.url)
     assert not m.started.wait(0.1)
 
 
-def test_only_the_tv_itself_triggers_a_resume(watching):
+def test_error_of_a_replaced_stream_is_ignored(watching):
     m, _, _, _ = watching
-    assert not m.reopened("192.168.1.7", PATH)
-    assert not m.reopened("127.0.0.1", "/stream/1.mp4?start=600")
+    m.on_error("tv", "http://pc/stream/1.mp4?start=600")
     assert not m.started.wait(0.1)
 
 
@@ -567,10 +555,97 @@ def test_only_the_tv_itself_triggers_a_resume(watching):
 def test_resume_gives_way_to_the_user(watching, stopped):
     m, _, s, tv = watching
     tv.socket_client.is_connected = False
-    assert m.reopened("127.0.0.1", PATH)
+    m.on_error("tv", m.sessions["tv"].url)
     if stopped:
         m.end_session("tv", s)
     else:
         tv.app_id = "YouTube"
     tv.socket_client.is_connected = True
     assert not m.started.wait(0.5)
+
+
+@pytest.fixture
+def film(series, monkeypatch, tmp_path):
+    """The first episode playing from HLS that starts at 600 s and has 300 s written."""
+    m, _ = series
+    made = []
+
+    class Film(hls.Film):
+        def __init__(self, item, probe, mode, audio_index, start):
+            folder = tmp_path / f"film{len(made)}"
+            folder.mkdir()
+            hls.Relay.__init__(self, folder)
+            self.item, self.entry, self.at = item, "index.m3u8", start
+            self.stopped = False
+            made.append(self)
+
+        def start(self):
+            self.playlist.write_text("#EXTM3U\n" + "#EXTINF:6.0,\nseg.ts\n" * 50)
+
+        def stop(self):
+            self.stopped = True
+
+    monkeypatch.setattr(hls, "Film", Film)
+    monkeypatch.setattr(media, "keyframe_before", lambda item, t: t)
+    tv = receiver()
+    options = []
+    load = tv.media_controller.play_media
+    tv.media_controller.play_media = lambda url, *a, **k: (load(url), options.append((a, k)))
+    m.get = lambda uuid: tv
+    m.play = m.real_play
+    m.play("tv", media.get("1"), 2, None, 600.0)
+    tv.media_controller.status.player_state = "PLAYING"
+    return m, tv, made, options
+
+
+def test_film_is_cast_as_hls_from_its_first_segment(film):
+    m, tv, (relay,), (((ctype,), kw),) = film
+    s = m.sessions["tv"]
+    assert tv.loads == [s.url] and s.url.endswith(f"/hls/{relay.key}/index.m3u8")
+    assert (ctype, kw["current_time"], s.offset) == (cast.HLS_TYPE, 0.0, 600.0)
+    assert m.relay(relay.key) is relay
+
+
+@pytest.mark.parametrize(("target", "native"), [(700, True), (600, True), (599, False),
+                                                (890, False), (2000, False)])
+def test_seek_restarts_ffmpeg_only_outside_of_what_is_written(film, target, native):
+    m, tv, made, _ = film
+    m.control("tv", "seek", target)
+    if native:
+        assert tv.loads[1:] == [f"seek {target - 600.0}"] and len(made) == 1
+        assert m.sessions["tv"].last_pos == target
+    else:
+        old, new = made
+        assert old.stopped and new.at == target and m.relays["tv"] is new
+
+
+def test_seek_after_the_player_failed_loads_the_film_again(film):
+    m, tv, made, _ = film
+    tv.media_controller.status.player_state = "IDLE"
+    m.control("tv", "seek", 700)
+    assert len(made) == 2 and tv.loads[1].startswith("http")
+
+
+def test_film_that_fails_to_start_leaves_the_tv_alone(film, monkeypatch):
+    m, tv, made, _ = film
+    before = m.sessions["tv"]
+
+    def broken(self, cancelled=None):
+        raise RuntimeError("ffmpeg")
+
+    monkeypatch.setattr(hls.Film, "wait_ready", broken)
+    with pytest.raises(RuntimeError):
+        m.control("tv", "seek", 3000)
+    assert m.sessions["tv"] is before and m.relays["tv"] is made[0]
+    assert not made[0].stopped and made[1].stopped and len(tv.loads) == 1
+
+
+def test_ending_and_leaving_for_another_app_stop_ffmpeg(film):
+    m, tv, (relay,), _ = film
+    m._casts["tv"] = tv
+    tv.app_id = "233637DE"
+    m.check_taken("tv")
+    assert not relay.stopped  # our receiver may still be starting
+    m.sessions["tv"].started_at -= 60
+    m.check_taken("tv")
+    assert relay.stopped and m.relays == {} and m.sessions == {}

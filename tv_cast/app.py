@@ -6,25 +6,21 @@ from contextlib import asynccontextmanager
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
-import anyio
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from . import live, media, posters, progress
+from . import hls, live, media, posters, progress
 from .cast import lan_ip, manager
 from .cli import twitch as twitch_cli
 from .config import settings
 
 log = logging.getLogger("tvcast")
 STATIC = Path(__file__).parent / "static"
-# The receiver may open a stream URL again (or a seek restarts it) before dropping the old
-# connection; one ffmpeg per client and file keeps the GPU from encoding the same film twice.
-_streams: dict[tuple[str, str], asyncio.subprocess.Process] = {}
 
 
 @asynccontextmanager
@@ -148,6 +144,8 @@ async def play(req: PlayRequest):
                                     req.transcode)
     except KeyError as e:
         raise HTTPException(404, "телевизор не найден") from e
+    except RuntimeError as e:
+        raise HTTPException(422, str(e)) from e
     if s is None:  # another play or a stop came in while this one was being prepared
         return {"started": False}
     return {"started": True, "mode": s.mode, "reason": s.reason}
@@ -174,14 +172,17 @@ async def play_live(req: LiveRequest):
     return {"channel": channel, "started": s is not None}
 
 
-@app.get("/live/{key}/{name}")
-async def live_file(key: str, name: str):
-    path = manager.live_file(key, name)
+@app.get("/hls/{key}/{name}")
+def hls_file(key: str, name: str):
+    relay = manager.relay(key)
+    # A playlist is rewritten every few seconds; a cached copy freezes the picture on the TV.
+    headers = {"Cache-Control": "no-cache"}
+    if relay and (text := relay.text(name)) is not None:
+        return Response(text, media_type=hls.MEDIA_TYPES[".m3u8"], headers=headers)
+    path = relay.file(name) if relay else None
     if path is None:
         raise HTTPException(404, "нет такого потока")
-    media_type = "application/vnd.apple.mpegurl" if name == live.PLAYLIST else "video/mp2t"
-    # The playlist is rewritten every 2 s; a cached copy freezes the picture on the TV.
-    return FileResponse(path, media_type=media_type, headers={"Cache-Control": "no-cache"})
+    return FileResponse(path, media_type=hls.MEDIA_TYPES[path.suffix], headers=headers)
 
 
 class ControlRequest(BaseModel):
@@ -242,72 +243,6 @@ async def direct(item_id: str, ext: str):
     item = _item(item_id)
     # Starlette's FileResponse answers Range requests, which the TV needs for seeking.
     return FileResponse(item.path, media_type="video/webm" if ext == "webm" else "video/mp4")
-
-
-async def _tail(stream: asyncio.StreamReader, keep: int = 4096) -> bytes:
-    # Left unread, a full stderr pipe blocks ffmpeg mid-stream on files with broken frames.
-    tail = b""
-    while chunk := await stream.read(4096):
-        tail = (tail + chunk)[-keep:]
-    return tail
-
-
-async def _pipe(cmd: list[str], request: Request, key: tuple[str, str],
-                chunk: int = 256 * 1024):
-    proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-    )
-    assert proc.stdout is not None and proc.stderr is not None
-    err_task = asyncio.create_task(_tail(proc.stderr))
-    prev = _streams.get(key)
-    if prev is not None and prev.returncode is None:
-        prev.kill()
-    _streams[key] = proc
-    try:
-        while True:
-            data = await proc.stdout.read(chunk)
-            if not data:
-                break
-            yield data
-            if await request.is_disconnected():
-                break
-    finally:
-        if _streams.get(key) is proc:
-            del _streams[key]
-        # Shielded: a client disconnect cancels this generator, and an abandoned cleanup
-        # would leak the process and its pipes.
-        tail = b""
-        with anyio.CancelScope(shield=True), anyio.move_on_after(10):
-            if proc.returncode is None:
-                proc.kill()
-            # proc.wait() returns only after every pipe closes, and stdout paused by a slow
-            # client never reaches EOF unless it is read out.
-            while await proc.stdout.read(chunk):
-                pass
-            await proc.wait()
-            tail = await err_task
-        err = tail.decode(errors="ignore").strip()
-        if err and proc.returncode not in (0, -9):
-            log.warning("ffmpeg (%s): %s", proc.returncode, err[-500:])
-
-
-@app.get("/stream/{item_id}.mp4")
-async def stream(request: Request, item_id: str, mode: str = "remux", audio: int | None = None,
-                 start: float = 0.0):
-    if mode not in ("remux", "transcode"):
-        raise HTTPException(400, "mode")
-    item = _item(item_id)
-    client = request.client.host if request.client else ""
-    if await run_in_threadpool(manager.reopened, client, f"{request.url.path}?{request.url.query}"):
-        raise HTTPException(503, "фильм запускается заново с места обрыва")
-    try:
-        probe = await run_in_threadpool(media.probe, item)
-    except Exception as e:
-        raise HTTPException(422, f"ffprobe не смог прочитать файл: {e}") from e
-    # May run a trial ffmpeg once (media.gpu_tonemap), which must not stall the event loop.
-    cmd = await run_in_threadpool(media.ffmpeg_stream_cmd, item, probe, mode, audio, start)
-    log.info("ffmpeg: %s", " ".join(cmd))
-    return StreamingResponse(_pipe(cmd, request, (client, item.id)), media_type="video/mp4")
 
 
 @app.get("/subs/{item_id}/{key}.vtt")

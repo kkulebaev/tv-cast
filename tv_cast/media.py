@@ -39,6 +39,11 @@ _LANGS = {
 Mode = Literal["direct", "remux", "transcode"]
 # Longer than a B-frame reordering delay, shorter than any sane keyframe interval.
 SEEK_MARGIN = 0.2
+HLS_PLAYLIST = "index.m3u8"
+HLS_MASTER = "master.m3u8"
+# What the muxers write; anything else asked for is refused.
+HLS_FILE = re.compile(r"init\.mp4|seg[0-9]+\.(?:ts|m4s)")
+HLS_TIME = 6
 
 
 @dataclass
@@ -72,6 +77,7 @@ class Probe:
     pix_fmt: str
     width: int
     height: int
+    level: int = 0
     color_transfer: str = ""
     # Stream index of an embedded cover image (MKV attachment or MP4 "attached pic").
     cover: int | None = None
@@ -313,6 +319,7 @@ def probe(item: Item) -> Probe:
         pix_fmt=video.get("pix_fmt", ""),
         width=video.get("width", 0),
         height=video.get("height", 0),
+        level=video.get("level", 0),
         color_transfer=video.get("color_transfer", ""),
         cover=next((s["index"] for s in streams if s["codec_type"] == "video"
                     and s.get("disposition", {}).get("attached_pic")), None),
@@ -401,9 +408,14 @@ def _transcode_video(p: Probe, vaapi: bool) -> list[str]:
     return out
 
 
-def ffmpeg_stream_cmd(
-    item: Item, p: Probe, mode: Mode, audio_index: int | None, start: float,
-) -> list[str]:
+def _fmp4(p: Probe, mode: Mode) -> bool:
+    # TS is the safest for H.264, but HLS carries HEVC and VP9 only in fragmented MP4.
+    return mode == "remux" and p.video_codec != "h264"
+
+
+def ffmpeg_hls_cmd(item: Item, p: Probe, mode: Mode, audio_index: int | None,
+                   start: float) -> list[str]:
+    """Writes into the current directory, so that no path ends up in a playlist."""
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin"]
     vaapi = mode == "transcode" and Path(settings.vaapi_device).exists()
     if vaapi:
@@ -412,6 +424,9 @@ def ffmpeg_stream_cmd(
         if p.color_transfer not in HDR_TRANSFERS or gpu_tonemap():
             cmd += ["-hwaccel", "vaapi", "-hwaccel_device", "va",
                     "-hwaccel_output_format", "vaapi"]
+    # Ahead of the TV, so it can seek and sit out a slow spot, but not at full speed: a film
+    # given up after a minute shouldn't cost the disk all of its gigabytes.
+    cmd += ["-readrate", "4", "-readrate_initial_burst", "120"]
     if start > 0:
         if mode == "remux":
             # Seeking goes by DTS, which B-frames put before the keyframe's PTS: asked for the
@@ -431,6 +446,8 @@ def ffmpeg_stream_cmd(
 
     if mode == "transcode":
         cmd += _transcode_video(p, vaapi)
+        # Segments can only be cut at keyframes.
+        cmd += ["-force_key_frames", f"expr:gte(t,n_forced*{HLS_TIME})"]
     else:
         cmd += ["-c:v", "copy"]
         if p.video_codec == "hevc":
@@ -438,20 +455,38 @@ def ffmpeg_stream_cmd(
             cmd += ["-tag:v", "hvc1"]
 
     if chosen:
-        if chosen.codec in {"aac", "mp3"} and chosen.channels <= 2:
+        if chosen.codec == "aac" and chosen.channels <= 2:
             cmd += ["-c:a", "copy"]
+            if _fmp4(p, mode):
+                # MP4 refuses the AAC of a .ts file as it is; any other AAC passes unchanged.
+                cmd += ["-bsf:a", "aac_adtstoasc"]
         else:
-            # Some rips drop stretches of audio while the timestamps keep going. MP4 plays AAC
-            # frames back to back, so every gap would pull the sound off the picture for the
+            # Some rips drop stretches of audio while the timestamps keep going. The player puts
+            # AAC frames back to back, so every gap would pull the sound off the picture for the
             # rest of the film; async fills the gaps with silence instead.
             cmd += ["-af", "aresample=async=1", "-c:a", "aac", "-ac", "2", "-b:a", "192k"]
 
     cmd += ["-sn", "-dn"]
-    # Fragmented MP4 can be written to a pipe; a regular MP4 needs a seekable output.
-    # A fragment holds its video first and the audio after it. Cut at keyframes, a 4K film
-    # puts the first audio megabytes in, past what the receiver probes, and plays silent.
-    return cmd + ["-f", "mp4", "-movflags", "empty_moov+default_base_moof",
-                  "-frag_duration", "200000", "pipe:1"]
+    segments = (["-hls_segment_type", "fmp4", "-hls_segment_filename", "seg%d.m4s"]
+                if _fmp4(p, mode) else ["-hls_segment_filename", "seg%d.ts"])
+    return cmd + ["-f", "hls", "-hls_time", str(HLS_TIME), "-hls_list_size", "0",
+                  "-hls_playlist_type", "event", "-hls_flags", "temp_file", *segments,
+                  HLS_PLAYLIST]
+
+
+def hls_master(item: Item, p: Probe, mode: Mode) -> str | None:
+    """HEVC needs a master playlist to name the codec: a player that has to guess takes it for
+    H.264. ffmpeg's own one has no CODECS for HEVC, and no stream at all for copied audio."""
+    if mode != "remux" or p.video_codec != "hevc" or p.level <= 0:
+        return None
+    codecs = [f"hvc1.{'2.4' if '10' in p.video_profile else '1.6'}.L{p.level}.B0"]
+    if p.audio:
+        codecs.append("mp4a.40.2")
+    # The peak is unknown; twice the average is typical for films.
+    bandwidth = int(2 * 8 * item.size / p.duration) if p.duration > 0 else 40_000_000
+    return ("#EXTM3U\n#EXT-X-VERSION:7\n"
+            f"#EXT-X-STREAM-INF:BANDWIDTH={bandwidth},RESOLUTION={p.width}x{p.height},"
+            f'CODECS="{",".join(codecs)}"\n{HLS_PLAYLIST}\n')
 
 
 def keyframe_before(item: Item, t: float) -> float:

@@ -17,17 +17,17 @@ from pychromecast.controllers.media import (
 )
 from pychromecast.error import PyChromecastError
 
-from . import live, media, progress
+from . import hls, live, media, progress
 from .config import settings
 from .playback import NextUp, PlaybackManager, episode_label
 
 log = logging.getLogger("tvcast.cast")
+HLS_TYPE = "application/x-mpegURL"
+# The receiver takes HLS segments for TS unless told otherwise.
+FMP4 = {"hlsSegmentFormat": "fmp4", "hlsVideoSegmentFormat": "fmp4"}
 # A load that hasn't started playing by then is stuck: the receiver sometimes sits on BUFFERING
 # for minutes with its socket buffer full, while the same URL loaded again starts at once.
 STALL_LIMIT = 25.0
-# The receiver may open a stream twice while loading it; a request this long after playback
-# began means it lost the connection.
-REOPEN_AFTER = 10.0
 RECOVER_TRIES = 3
 # How long a TV that dropped off Wi-Fi gets to come back.
 RECONNECT_LIMIT = 60.0
@@ -44,7 +44,7 @@ class Session:
     force_transcode: bool
     duration: float
     url: str = ""
-    # Streamed (remux/transcode) output always starts at t=0, so the receiver's clock
+    # HLS (remux/transcode) output always starts at t=0, so the receiver's clock
     # is relative to where ffmpeg was told to start.
     offset: float = 0.0
     # Film time last seen by the tracker; tells a real ending from a stream that broke off.
@@ -70,7 +70,7 @@ class _Listener(MediaStatusListener):
 
     def new_media_status(self, status):
         self.manager.note_state(self.uuid, status)
-        # A seek in a piped stream reloads the URL and reports the old one as IDLE/INTERRUPTED,
+        # A seek that restarts ffmpeg loads a new URL and reports the old one as IDLE/INTERRUPTED,
         # so only the end of the current URL closes the session. ERROR keeps it for its message.
         if status.player_state == "IDLE" and status.idle_reason == "ERROR":
             self.manager.on_error(self.uuid, status.content_id)
@@ -113,9 +113,11 @@ class CastManager(PlaybackManager[Session]):
         super().__init__()
         self._casts: dict[str, pychromecast.Chromecast] = {}
         self._browser = None
-        self.lives: dict[str, live.Stream] = {}
+        # What feeds each TV that isn't playing a file as it is.
+        self.relays: dict[str, hls.Relay] = {}
 
     def start(self):
+        hls.clean_up()
         self._browser = pychromecast.get_chromecasts(
             blocking=False, callback=self._on_cast, known_hosts=settings.known_hosts
         )
@@ -128,10 +130,24 @@ class CastManager(PlaybackManager[Session]):
             for uuid in list(self.sessions):
                 self.save(uuid, flush=False)
                 self.check_stall(uuid)
+                self.check_taken(uuid)
             self.save(None)
-            for uuid, stream in list(self.lives.items()):
-                if not stream.alive:
+            for uuid, stream in list(self.relays.items()):
+                if isinstance(stream, live.Stream) and not stream.alive:
                     self._live_ended(uuid, stream)
+
+    def _taken(self, cast: pychromecast.Chromecast, session: Session) -> bool:
+        """Another app opened on the TV; the grace period covers our own receiver launching."""
+        return (cast.app_id not in (None, APP_MEDIA_RECEIVER)
+                and time.time() - session.started_at > 30)
+
+    def check_taken(self, uuid: str):
+        # With no page open nobody asks for the status, and ffmpeg would write the film on.
+        session = self.sessions.get(uuid)
+        with self._lock:
+            cast = self._casts.get(uuid)
+        if session and cast and self._taken(cast, session):
+            self.end_session(uuid, session)
 
     def note_state(self, uuid: str, status):
         session = self.sessions.get(uuid)
@@ -189,45 +205,25 @@ class CastManager(PlaybackManager[Session]):
         if session is not None and session.url == url:
             self._recover(uuid, session)
 
-    def reopened(self, host: str, path: str) -> bool:
-        """Whether this request is a TV asking again for a stream it was already playing.
-
-        After losing the connection the receiver opens the URL anew and expects the bytes that
-        come next, but a piped stream can only start over, and the decoder fails on that. So the
-        request is to be refused: the film gets loaded again from where it stopped."""
-        with self._lock:
-            found = next(((u, s) for u, s in self.sessions.items()
-                          if s.url.endswith(path) and u in self._casts
-                          and self._casts[u].cast_info.host == host), None)
-        if found is None:
-            return False
-        uuid, session = found
-        if session.recovering:
-            return True
-        if session.playing_at is None or time.time() - session.playing_at < REOPEN_AFTER:
-            return False
-        return self._recover(uuid, session)
-
-    def _recover(self, uuid: str, session: Session) -> bool:
+    def _recover(self, uuid: str, session: Session):
+        """The TV gave up on a film it was playing, e.g. after a long time without Wi-Fi."""
         item = media.get(session.item_id)
         with self._lock:
-            if session.recovering:
-                return True
             # A paused film must not start playing by itself.
-            if (item is None or session.channel or session.playing_at is None or session.paused
+            if (item is None or session.recovering or session.channel
+                    or session.playing_at is None or session.paused
                     or self.sessions.get(uuid) is not session):
-                return False
+                return
             streak = session.recoveries if session.last_pos - session.offset < 60 else 0
             if streak >= RECOVER_TRIES:
-                return False
+                return
             session.recovering = True
             gen = self._generation(uuid)
         log.warning("%s lost its stream on %s at %.0f s; resuming", session.title, uuid,
                     session.last_pos)
-        # Called from the socket thread and from a web request; a load would block either.
+        # Called from the socket thread, which a load would block.
         threading.Thread(target=self._resume, args=(uuid, session, item, gen, streak + 1),
                          daemon=True).start()
-        return True
 
     def _resume(self, uuid: str, lost: Session, item: media.Item, gen: int, recoveries: int):
         current, pos = lost, lost.last_pos
@@ -277,19 +273,19 @@ class CastManager(PlaybackManager[Session]):
                 return False
         return True
 
-    def _drop_live(self, uuid: str):
+    def _drop_relay(self, uuid: str):
         with self._lock:
-            stream = self.lives.pop(uuid, None)
-        if stream:
-            stream.stop()
+            relay = self.relays.pop(uuid, None)
+        if relay:
+            relay.stop()
 
     def _live_ended(self, uuid: str, stream: live.Stream):
         with self._lock:
-            if self.lives.get(uuid) is not stream:
+            if self.relays.get(uuid) is not stream:
                 return
-            del self.lives[uuid]
+            del self.relays[uuid]
             session = self.sessions.get(uuid)
-            on_tv = session is not None and session.url.endswith(f"/{stream.key}/{live.PLAYLIST}")
+            on_tv = session is not None and f"/{stream.key}/" in session.url
             if on_tv:
                 del self.sessions[uuid]
                 self.errors[uuid] = live.ended(stream.channel)
@@ -304,10 +300,9 @@ class CastManager(PlaybackManager[Session]):
             except Exception:
                 log.exception("could not stop %s after the stream ended", uuid)
 
-    def live_file(self, key: str, name: str):
+    def relay(self, key: str) -> hls.Relay | None:
         with self._lock:
-            stream = next((s for s in self.lives.values() if s.key == key), None)
-        return stream.file(name) if stream else None
+            return next((r for r in self.relays.values() if r.key == key), None)
 
     def save(self, uuid: str | None, flush: bool = True):
         # Saving is a side effect: a full disk or a flaky TV must not break playback control
@@ -386,8 +381,8 @@ class CastManager(PlaybackManager[Session]):
         for uuid in list(self.sessions):
             self.save(uuid, flush=False)
         self.save(None)
-        for uuid in list(self.lives):
-            self._drop_live(uuid)
+        for uuid in list(self.relays):
+            self._drop_relay(uuid)
         if self._browser:
             self._browser.stop_discovery()
         for cast in self._casts.values():
@@ -423,10 +418,11 @@ class CastManager(PlaybackManager[Session]):
         # session must not lose it to a stale check.
         with self._lock:
             ended = self.sessions.get(uuid) is session
+            relay = self.relays.pop(uuid, None) if ended else None
             if ended:
                 del self.sessions[uuid]
-        if ended and session.channel:
-            self._drop_live(uuid)
+        if relay:
+            relay.stop()
 
     def get(self, uuid: str) -> pychromecast.Chromecast:
         with self._lock:
@@ -463,6 +459,7 @@ class CastManager(PlaybackManager[Session]):
         mode, reason = media.plan(probe, audio_index, force_transcode)
         base = f"http://{local_ip_for(cast.cast_info.host)}:{settings.port}"
 
+        relay = None
         if mode == "direct":
             url = f"{base}/media/{item.id}{item.path.suffix.lower()}"
             content_type = "video/webm" if item.path.suffix.lower() == ".webm" else "video/mp4"
@@ -470,11 +467,19 @@ class CastManager(PlaybackManager[Session]):
         else:
             if mode == "remux":
                 start = media.keyframe_before(item, start)
-            q = f"mode={mode}&start={start:.3f}"
-            if audio_index is not None:
-                q += f"&audio={audio_index}"
-            url = f"{base}/stream/{item.id}.mp4?{q}"
-            content_type = "video/mp4"
+            relay = hls.Film(item, probe, mode, audio_index, start)
+            # What the TV shows now plays on until the new stream has something to show.
+            try:
+                relay.start()
+                ready = relay.wait_ready(lambda: self._generation(uuid) != gen)
+            except Exception:
+                relay.stop()
+                raise
+            if not ready:
+                relay.stop()
+                return None
+            url = f"{base}/hls/{relay.key}/{relay.entry}"
+            content_type = HLS_TYPE
             offset, current_time = start, 0.0
 
         subtitles = None
@@ -490,25 +495,34 @@ class CastManager(PlaybackManager[Session]):
             duration=probe.duration, url=url, offset=offset, last_pos=offset + current_time,
         )
         with self._lock:
-            if self._generation(uuid) != gen:
-                log.info("not starting %s: superseded on %s", item.rel, uuid)
-                return None
-            self.sessions[uuid] = session
-            # Whatever ended before is no longer what "next" or the player's notes are about.
-            self.finished.pop(uuid, None)
-            self.errors.pop(uuid, None)
-        self._drop_live(uuid)
+            current = self._generation(uuid) == gen
+            old = self.relays.pop(uuid, None) if current else relay
+            if current:
+                if relay:
+                    self.relays[uuid] = relay
+                self.sessions[uuid] = session
+                # Whatever ended before is no longer what "next" or the player's notes are about.
+                self.finished.pop(uuid, None)
+                self.errors.pop(uuid, None)
+        if old:
+            old.stop()
+        if not current:
+            log.info("not starting %s: superseded on %s", item.rel, uuid)
+            return None
         log.info("play %s on %s: %s (%s) %s", item.rel, uuid, mode, reason, url)
 
         mc = cast.media_controller
         mc.play_media(
             url, content_type,
             title=item.title,
-            current_time=current_time or None,
+            # Sent even when 0: a playlist still being written counts as live, and without a
+            # position the receiver starts live content at its end.
+            current_time=current_time,
             stream_type=STREAM_TYPE_BUFFERED,
             metadata={"metadataType": METADATA_TYPE_MOVIE, "title": item.title},
             subtitles=subtitles,
             subtitles_lang=sub_lang,
+            media_info=FMP4 if relay and relay.file("init.mp4") else None,
         )
         mc.block_until_active(timeout=20)
         return session
@@ -529,7 +543,7 @@ class CastManager(PlaybackManager[Session]):
                 stream.stop()
                 raise
             base = f"http://{local_ip_for(cast.cast_info.host)}:{settings.port}"
-            url = f"{base}/live/{stream.key}/{live.PLAYLIST}"
+            url = f"{base}/hls/{stream.key}/{hls.PLAYLIST}"
             session = Session(
                 item_id="", title=channel, mode="live",
                 reason=live.describe(channel, quality), audio_index=None, sub_key=None,
@@ -539,8 +553,8 @@ class CastManager(PlaybackManager[Session]):
             with self._lock:
                 old = None
                 if ready and self._generation(device) == gen:
-                    old = self.lives.pop(device, None)
-                    self.lives[device] = stream
+                    old = self.relays.pop(device, None)
+                    self.relays[device] = stream
                     self.sessions[device] = session
                     self.finished.pop(device, None)
                     self.errors.pop(device, None)
@@ -555,7 +569,7 @@ class CastManager(PlaybackManager[Session]):
             log.info("live twitch.tv/%s (%s) on %s: %s", channel, quality, device, url)
             mc = cast.media_controller
             mc.play_media(
-                url, "application/x-mpegURL",
+                url, HLS_TYPE,
                 title=channel,
                 stream_type=STREAM_TYPE_LIVE,
                 metadata={"metadataType": METADATA_TYPE_GENERIC, "title": channel,
@@ -590,22 +604,26 @@ class CastManager(PlaybackManager[Session]):
                     # Otherwise the receiver lingers on its idle cast screen for minutes.
                     cast.quit_app()
                     self.sessions.pop(uuid, None)
-                self._drop_live(uuid)
+                self._drop_relay(uuid)
             case "seek":
                 target = max(0.0, float(value or 0))
                 if session and session.channel:
                     return
-                if session and session.mode != "direct":
-                    # A piped stream has no byte ranges to seek in: restart ffmpeg there.
-                    item = media.get(session.item_id)
-                    if item:
-                        self.play(uuid, item, session.audio_index, session.sub_key,
-                                  target, session.force_transcode)
+                with self._lock:
+                    relay = self.relays.get(uuid)
+                offset = session.offset if session else 0.0
+                item = media.get(session.item_id) if session else None
+                if session and item and isinstance(relay, hls.Film) and (
+                        mc.status.player_state == "IDLE" or not relay.covers(target - offset)):
+                    # Outside of what is written ffmpeg starts anew; a player that failed or
+                    # ended has nothing loaded to seek in.
+                    self.play(uuid, item, session.audio_index, session.sub_key,
+                              target, session.force_transcode)
                 else:
                     if session:
                         # Lets a FINISHED right after a jump to the credits count as watched.
                         session.last_pos = target
-                    mc.seek(target)
+                    mc.seek(max(0.0, target - offset))
             case "next":
                 self._play_next(uuid, session)
             case "cancel_next":
@@ -621,9 +639,7 @@ class CastManager(PlaybackManager[Session]):
         cast = self.get(device)
         ms = cast.media_controller.status
         session = self.sessions.get(device)
-        # Another app opened on the TV; the grace period covers our own receiver still launching.
-        if (session and cast.app_id not in (None, APP_MEDIA_RECEIVER)
-                and time.time() - session.started_at > 30):
+        if session and self._taken(cast, session):
             self.end_session(device, session)
             session = None
         offset = session.offset if session else 0.0

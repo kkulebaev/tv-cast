@@ -67,7 +67,7 @@ def vf(cmd: list[str]) -> str:
 
 
 def test_remux_copies_video_and_converts_audio(no_vaapi):
-    cmd = media.ffmpeg_stream_cmd(
+    cmd = media.ffmpeg_hls_cmd(
         item(), probe(audio=[Track(3, "dts", channels=6, default=True)]), "remux", None, 12.5)
     assert cmd[cmd.index("-ss") + 1] == "12.700"
     assert cmd.index("-noaccurate_seek") < cmd.index("-i")
@@ -77,37 +77,31 @@ def test_remux_copies_video_and_converts_audio(no_vaapi):
 
 
 def test_converted_audio_fills_gaps_with_silence(no_vaapi):
-    cmd = media.ffmpeg_stream_cmd(
+    cmd = media.ffmpeg_hls_cmd(
         item(), probe(audio=[Track(1, "mp2", default=True)]), "remux", None, 0)
     assert cmd[cmd.index("-af") + 1] == "aresample=async=1"
 
 
 def test_copied_audio_has_no_filter(no_vaapi):
-    cmd = media.ffmpeg_stream_cmd(item(), probe(), "remux", None, 0)
+    cmd = media.ffmpeg_hls_cmd(item(), probe(), "remux", None, 0)
     assert cmd[cmd.index("-c:a") + 1] == "copy"
     assert "-af" not in cmd
 
 
 def test_transcode_seeks_to_the_exact_time(no_vaapi):
-    cmd = media.ffmpeg_stream_cmd(item(), probe(), "transcode", None, 12.5)
+    cmd = media.ffmpeg_hls_cmd(item(), probe(), "transcode", None, 12.5)
     assert cmd[cmd.index("-ss") + 1] == "12.500"
     assert "-noaccurate_seek" not in cmd
 
 
-def test_mp4_fragments_are_too_short_to_push_the_audio_away(no_vaapi):
-    cmd = media.ffmpeg_stream_cmd(item(), probe(), "remux", None, 0)
-    assert int(cmd[cmd.index("-frag_duration") + 1]) <= 500_000
-    assert "frag_keyframe" not in cmd[cmd.index("-movflags") + 1]
-
-
 def test_remux_tags_hevc_as_hvc1(no_vaapi):
-    cmd = media.ffmpeg_stream_cmd(item(), probe(video_codec="hevc"), "remux", None, 0)
+    cmd = media.ffmpeg_hls_cmd(item(), probe(video_codec="hevc"), "remux", None, 0)
     assert "hvc1" in cmd
     assert "-ss" not in cmd
 
 
 def test_transcode_sdr_decodes_on_gpu_with_software_fallback(vaapi):
-    cmd = media.ffmpeg_stream_cmd(item(), probe(), "transcode", None, 0)
+    cmd = media.ffmpeg_hls_cmd(item(), probe(), "transcode", None, 0)
     assert cmd.index("-hwaccel") < cmd.index("-i")
     assert vf(cmd) == "format=nv12|vaapi,hwupload,scale_vaapi=format=nv12"
     assert "h264_vaapi" in cmd
@@ -116,7 +110,7 @@ def test_transcode_sdr_decodes_on_gpu_with_software_fallback(vaapi):
 
 def test_transcode_hdr_uses_libplacebo_on_gpu(vaapi, monkeypatch):
     monkeypatch.setattr(media, "gpu_tonemap", lambda: True)
-    cmd = media.ffmpeg_stream_cmd(item(), probe(color_transfer="smpte2084"), "transcode", None, 0)
+    cmd = media.ffmpeg_hls_cmd(item(), probe(color_transfer="smpte2084"), "transcode", None, 0)
     assert cmd.index("-hwaccel") < cmd.index("-i")
     assert vf(cmd).startswith("libplacebo=") and vf(cmd).endswith(",hwupload")
     assert cmd[cmd.index("-color_trc") + 1] == "bt709"
@@ -125,14 +119,34 @@ def test_transcode_hdr_uses_libplacebo_on_gpu(vaapi, monkeypatch):
 def test_transcode_hdr_without_vulkan_tonemaps_on_cpu(vaapi, monkeypatch):
     monkeypatch.setattr(media, "gpu_tonemap", lambda: False)
     hlg = probe(color_transfer="arib-std-b67")
-    cmd = media.ffmpeg_stream_cmd(item(), hlg, "transcode", None, 0)
+    cmd = media.ffmpeg_hls_cmd(item(), hlg, "transcode", None, 0)
     # zscale can't take VAAPI frames, so decoding has to stay in software.
     assert "-hwaccel" not in cmd
     assert "tonemap=tonemap=hable" in vf(cmd)
 
 
+def test_segments_are_ts_for_h264_and_mp4_for_the_rest(no_vaapi):
+    def segment(codec, mode):
+        cmd = media.ffmpeg_hls_cmd(item(), probe(video_codec=codec), mode, None, 0)
+        return cmd[cmd.index("-hls_segment_filename") + 1]
+
+    assert segment("h264", "remux") == "seg%d.ts"
+    assert segment("hevc", "remux") == segment("vp9", "remux") == "seg%d.m4s"
+    assert segment("hevc", "transcode") == "seg%d.ts"  # H.264 by then
+
+
+def test_master_playlist_names_the_hevc_codec():
+    uhd = probe(video_codec="hevc", video_profile="Main 10", level=153)
+    film = replace(item(), size=1_000_000)
+    assert ('BANDWIDTH=160000,RESOLUTION=1920x1080,CODECS="hvc1.2.4.L153.B0,mp4a.40.2"\nindex.m3u8'
+            in media.hls_master(film, uhd, "remux"))
+    # H.264 goes without one, the way Twitch does.
+    assert media.hls_master(film, uhd, "transcode") is None
+    assert media.hls_master(film, probe(), "remux") is None
+
+
 def test_transcode_without_vaapi_uses_libx264(no_vaapi):
-    cmd = media.ffmpeg_stream_cmd(item(), probe(), "transcode", None, 0)
+    cmd = media.ffmpeg_hls_cmd(item(), probe(), "transcode", None, 0)
     assert "libx264" in cmd
     assert "-vf" not in cmd
     assert "-init_hw_device" not in cmd

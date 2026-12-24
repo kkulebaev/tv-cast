@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from tv_cast import app, cast, cli, live, progress
+from tv_cast import app, cast, cli, hls, live, progress
 
 
 @pytest.mark.parametrize(
@@ -35,7 +35,7 @@ def test_a_recording_is_not_taken_for_a_channel_of_digits(value):
 
 def fake_cmds(stream, segments=3, source_runs=True):
     source = [sys.executable, "-c", "import time; time.sleep(30)" if source_runs else "pass"]
-    body = "".join(f"seg{i}.ts\\n" for i in range(segments))
+    body = "".join(f"#EXTINF:4,\\nseg{i}.ts\\n" for i in range(segments))
     writer = (f"import time; open({str(stream.playlist)!r}, 'w').write('#EXTM3U\\n{body}');"
               " time.sleep(30)")
     return [source, [sys.executable, "-c", writer]]
@@ -47,7 +47,7 @@ def test_ready_once_enough_segments_are_written():
     try:
         assert s.wait_ready(timeout=10, every=0.05)
         assert s.alive
-        assert s.file("live.m3u8") == s.playlist
+        assert "seg2.ts" in s.text("index.m3u8")
     finally:
         s.stop()
     assert not s.dir.exists()
@@ -75,7 +75,7 @@ def test_wait_gives_up_when_cancelled():
         s.stop()
 
 
-@pytest.mark.parametrize("name", ["../live.m3u8", "x.ts", "seg1.ts.bak", "live.m3u8/.."])
+@pytest.mark.parametrize("name", ["../index.m3u8", "x.ts", "seg1.ts.bak", "index.m3u8/.."])
 def test_only_muxer_files_are_served(name):
     s = live.Stream("chan")
     (s.dir / "x.ts").write_text("")
@@ -127,11 +127,11 @@ def manager(monkeypatch):
 def test_play_live_casts_the_local_playlist(manager):
     s = manager.play_live("tv", "chan", "720p")
     (_, url, ctype, kw), = manager._casts["tv"].calls
-    assert url.endswith("/live/kchan/live.m3u8") and url == s.url
+    assert url.endswith("/hls/kchan/index.m3u8") and url == s.url
     assert (ctype, kw["stream_type"]) == ("application/x-mpegURL", cast.STREAM_TYPE_LIVE)
     assert manager.sessions["tv"] is s and s.channel == "chan" and s.title == "chan"
     assert kw["metadata"]["title"] == "chan"
-    assert manager.lives["tv"].quality == "720p"
+    assert manager.relays["tv"].quality == "720p"
 
 
 def test_live_keeps_no_watch_history(manager):
@@ -142,29 +142,29 @@ def test_live_keeps_no_watch_history(manager):
         player_state="IDLE", idle_reason="FINISHED", content_id=s.url, current_time=5.0))
     assert progress.store.all() == {}
     assert "tv" not in manager.sessions and "tv" not in manager.finished
-    assert s.channel and manager.lives == {}
+    assert s.channel and manager.relays == {}
 
 
 def test_stop_ends_the_relay(manager):
     manager.play_live("tv", "chan")
-    stream = manager.lives["tv"]
+    stream = manager.relays["tv"]
     manager.control("tv", "stop")
-    assert stream.stopped and manager.lives == {} and manager.sessions == {}
+    assert stream.stopped and manager.relays == {} and manager.sessions == {}
 
 
 def test_a_new_channel_replaces_the_old_relay(manager):
     manager.play_live("tv", "one")
-    first = manager.lives["tv"]
+    first = manager.relays["tv"]
     manager.play_live("tv", "two")
-    assert first.stopped and manager.lives["tv"].channel == "two"
+    assert first.stopped and manager.relays["tv"].channel == "two"
 
 
 def test_ended_broadcast_stops_the_tv_and_says_why(manager):
     manager.play_live("tv", "chan")
-    stream = manager.lives["tv"]
+    stream = manager.relays["tv"]
     stream.alive = False
     manager._live_ended("tv", stream)
-    assert manager.sessions == {} and manager.lives == {}
+    assert manager.sessions == {} and manager.relays == {}
     assert "закончилась" in manager.errors["tv"]
     assert manager._casts["tv"].calls[-2:] == ["stop", "quit"]
 
@@ -175,18 +175,22 @@ def test_live_ignores_seek(manager):
     manager.control("tv", "seek", 30)
 
 
-def test_live_routes(monkeypatch, tmp_path):
-    playlist = tmp_path / "live.m3u8"
-    playlist.write_text("#EXTM3U\n")
-    monkeypatch.setattr(app.manager, "live_file",
-                        lambda key, name: playlist if (key, name) == ("k", "live.m3u8") else None)
+def test_hls_routes(monkeypatch, tmp_path):
+    relay = hls.Relay(tmp_path)
+    relay.playlist.write_text("#EXTM3U\n")
+    (tmp_path / "seg0.ts").write_bytes(b"ts")
+    (tmp_path / "ffmpeg.log").write_text("secret")
+    monkeypatch.setitem(app.manager.relays, "tv", relay)
     # Without the lifespan: it would start TV discovery on the real network.
     client = TestClient(app.app)
-    r = client.get("/live/k/live.m3u8")
-    assert r.status_code == 200
+    r = client.get(f"/hls/{relay.key}/index.m3u8")
+    assert (r.status_code, r.text) == (200, "#EXTM3U\n")
     assert r.headers["content-type"] == "application/vnd.apple.mpegurl"
     assert r.headers["cache-control"] == "no-cache"
-    assert client.get("/live/other/live.m3u8").status_code == 404
+    r = client.get(f"/hls/{relay.key}/seg0.ts")
+    assert (r.content, r.headers["content-type"]) == (b"ts", "video/mp2t")
+    for path in (f"{relay.key}/ffmpeg.log", f"{relay.key}/seg1.ts", "other/index.m3u8"):
+        assert client.get(f"/hls/{path}").status_code == 404
     r = client.post("/api/live", json={"device": "tv", "channel": "not a channel"})
     assert r.status_code == 400
 

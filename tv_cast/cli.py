@@ -5,7 +5,7 @@ import time
 import urllib.error
 import urllib.request
 
-from . import live
+from . import hls, live
 from .config import settings
 
 
@@ -66,7 +66,7 @@ def twitch(argv: list[str]):
     tv = pick_device([d for d in devices if d["connected"]] or devices, args.tv)
     print(f"{live.describe(channel, args.quality)} → {tv['name']}, жду поток…", flush=True)
     r = _api("/api/live", {"device": tv["id"], "channel": channel, "quality": args.quality},
-             timeout=live.READY_TIMEOUT + 30)
+             timeout=hls.READY_TIMEOUT + 30)
     if not r.get("started"):
         sys.exit("запуск отменён: на телевизоре успели запустить другое")
     print(f"идёт на {tv['name']}. Остановить: пульт в веб-интерфейсе", flush=True)

@@ -26,6 +26,13 @@ class Settings:
             / "tvcast"
         ).expanduser()
     )
+    # Films being watched are kept here as HLS; not /tmp, which is often in memory.
+    cache_dir: Path = field(
+        default_factory=lambda: Path(
+            os.environ.get("TVCAST_CACHE_DIR")
+            or Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "tvcast"
+        ).expanduser()
+    )
     autoplay: bool = field(
         default_factory=lambda: os.environ.get("TVCAST_AUTOPLAY", "1").lower()
         not in ("0", "false", "no", "off")
