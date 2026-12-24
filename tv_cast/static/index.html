@@ -201,7 +201,7 @@
       <button id="layout" title="Сетка или список"></button>
     </div>
     <form id="twitch" class="toolbar">
-      <input id="tw" type="text" aria-label="Twitch-канал или запись" list="twrecent" placeholder="Twitch-канал или ссылка на запись" autocomplete="off" enterkeyhint="go">
+      <input id="tw" type="text" aria-label="Twitch-канал" list="twrecent" placeholder="Twitch-канал или ссылка на него" autocomplete="off" enterkeyhint="go">
       <datalist id="twrecent"></datalist>
       <button class="primary">▶︎ Twitch</button>
     </form>
@@ -642,7 +642,8 @@ async function startPlay(id, start, tracks = {}) {
 }
 // On a phone the remote is what one wants next; on a computer the bar at the bottom is enough.
 const afterPlay = () => narrow() ? go({item: null, remote: true}, !!route.item) : route.item && back();
-const recentChannels = () => load("tvcast.twitch", []);
+// Recordings (videos/<id>) may still be remembered from when they were supported.
+const recentChannels = () => load("tvcast.twitch", []).filter(c => !c.includes("/"));
 const renderChannels = () => $("#twrecent").innerHTML = recentChannels().map(c => '<option value="' + esc(c) + '">').join("");
 $("#twitch").onsubmit = async e => {
   e.preventDefault();
@@ -749,7 +750,7 @@ function renderTracks(s) {
 
 function showTime(pos) {
   if (st?.session?.channel) {
-    const label = st.session.channel.startsWith("videos/") ? "● запись" : "● в эфире";
+    const label = "● в эфире";
     $$(".pos").forEach(el => el.textContent = label);
     $$(".dur").forEach(el => el.textContent = "");
     $("#bartime").textContent = label + " · Twitch";

@@ -166,8 +166,7 @@ async def play_live(req: LiveRequest):
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
     try:
-        s = await run_in_threadpool(manager.play_live, req.device, channel,
-                                    req.quality, live.start_offset(req.channel))
+        s = await run_in_threadpool(manager.play_live, req.device, channel, req.quality)
     except KeyError as e:
         raise HTTPException(404, "телевизор не найден") from e
     except RuntimeError as e:

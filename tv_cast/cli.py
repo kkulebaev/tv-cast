@@ -47,8 +47,8 @@ def _names(devices: list[dict]) -> str:
 
 def twitch(argv: list[str]):
     p = argparse.ArgumentParser(prog="tvcast twitch",
-                                description="Показать Twitch-канал или запись на телевизоре.")
-    p.add_argument("channel", help="логин канала, ссылка twitch.tv/… или twitch.tv/videos/…")
+                                description="Показать Twitch-канал на телевизоре.")
+    p.add_argument("channel", help="логин канала или ссылка twitch.tv/…")
     p.add_argument("quality", nargs="?", default="best", help="качество streamlink (best)")
     p.add_argument("--tv", default=settings.tv, help="имя, модель или IP телевизора")
     args = p.parse_args(argv)
@@ -64,10 +64,8 @@ def twitch(argv: list[str]):
             time.sleep(1)
     # Some TVs announce Cast but never accept the connection; one of those is no choice.
     tv = pick_device([d for d in devices if d["connected"]] or devices, args.tv)
-    print(f"{live.describe(channel, args.quality, live.start_offset(args.channel))} "
-          f"→ {tv['name']}, жду поток…", flush=True)
-    # The link as given: the server reads the recording's ?t= from it.
-    r = _api("/api/live", {"device": tv["id"], "channel": args.channel, "quality": args.quality},
+    print(f"{live.describe(channel, args.quality)} → {tv['name']}, жду поток…", flush=True)
+    r = _api("/api/live", {"device": tv["id"], "channel": channel, "quality": args.quality},
              timeout=live.READY_TIMEOUT + 30)
     if not r.get("started"):
         sys.exit("запуск отменён: на телевизоре успели запустить другое")

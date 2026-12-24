@@ -513,8 +513,7 @@ class CastManager(PlaybackManager[Session]):
         mc.block_until_active(timeout=20)
         return session
 
-    def play_live(self, device: str, channel: str, quality: str = "best",
-                  start: int = 0) -> Session | None:
+    def play_live(self, device: str, channel: str, quality: str = "best") -> Session | None:
         """Waits for the first segments before casting, so it can take tens of seconds; a play
         or stop meanwhile cancels it (None)."""
         gen = self._bump(device)
@@ -522,7 +521,7 @@ class CastManager(PlaybackManager[Session]):
             cast = self.get(device)
             if device in self.sessions:
                 self.save(device)
-            stream = live.Stream(channel, quality, start)
+            stream = live.Stream(channel, quality)
             try:
                 stream.start()
                 ready = stream.wait_ready(lambda: self._generation(device) != gen)
@@ -531,10 +530,9 @@ class CastManager(PlaybackManager[Session]):
                 raise
             base = f"http://{local_ip_for(cast.cast_info.host)}:{settings.port}"
             url = f"{base}/live/{stream.key}/{live.PLAYLIST}"
-            title = stream.title
             session = Session(
-                item_id="", title=title, mode="live",
-                reason=live.describe(channel, quality, start), audio_index=None, sub_key=None,
+                item_id="", title=channel, mode="live",
+                reason=live.describe(channel, quality), audio_index=None, sub_key=None,
                 force_transcode=False, duration=0.0, url=url,
                 channel=channel,
             )
@@ -558,9 +556,9 @@ class CastManager(PlaybackManager[Session]):
             mc = cast.media_controller
             mc.play_media(
                 url, "application/x-mpegURL",
-                title=title,
+                title=channel,
                 stream_type=STREAM_TYPE_LIVE,
-                metadata={"metadataType": METADATA_TYPE_GENERIC, "title": title,
+                metadata={"metadataType": METADATA_TYPE_GENERIC, "title": channel,
                           "subtitle": "Twitch"},
             )
             mc.block_until_active(timeout=20)
