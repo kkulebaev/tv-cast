@@ -90,7 +90,7 @@ def locate(item: media.Item, series: bool = False) -> tuple[Source, Path, media.
     """The picture's source and its cache file; cheap, so cache hits skip the ffmpeg queue."""
     probe = media.probe(item)
     src = source(item, probe, series)
-    origin = src[1] if src[0] == "image" else item.path
+    origin = src[1] if isinstance(src[1], Path) else item.path
     stamp = f"{VERSION}|{WIDTH}|{src}|{origin}|{Path(origin).stat().st_mtime}"
     name = f"{item.id}-{'s' if series else 'i'}-{hashlib.sha1(stamp.encode()).hexdigest()[:12]}"
     return src, settings.state_dir / "posters" / f"{name}.jpg", probe

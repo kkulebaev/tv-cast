@@ -28,18 +28,20 @@ class Progress:
         self._dirty = False
 
     def _load(self) -> dict[str, dict]:
-        if self._data is None:
-            try:
-                self._data = json.loads(self.path.read_text())
-            except FileNotFoundError:
-                self._data = {}
-            except ValueError:
-                # Kept aside: the next flush would otherwise overwrite the whole history.
-                bad = self.path.with_name(f"{self.path.name}.bad-{int(time.time())}")
-                self.path.rename(bad)
-                log.warning("unreadable %s moved to %s", self.path, bad)
-                self._data = {}
-        return self._data
+        if self._data is not None:
+            return self._data
+        data: dict[str, dict] = {}
+        try:
+            data = json.loads(self.path.read_text())
+        except FileNotFoundError:
+            pass
+        except ValueError:
+            # Kept aside: the next flush would otherwise overwrite the whole history.
+            bad = self.path.with_name(f"{self.path.name}.bad-{int(time.time())}")
+            self.path.rename(bad)
+            log.warning("unreadable %s moved to %s", self.path, bad)
+        self._data = data
+        return data
 
     def get(self, item_id: str) -> dict:
         with self._lock:

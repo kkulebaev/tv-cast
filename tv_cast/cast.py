@@ -3,6 +3,7 @@ import socket
 import threading
 import time
 from dataclasses import dataclass, field
+from typing import Literal
 from urllib.parse import quote
 
 import pychromecast
@@ -36,7 +37,7 @@ RECONNECT_LIMIT = 60.0
 class Session:
     item_id: str
     title: str
-    mode: media.Mode
+    mode: media.Mode | Literal["live"]
     reason: str
     audio_index: int | None
     sub_key: str | None
@@ -183,7 +184,7 @@ class CastManager(PlaybackManager[Session]):
         if new is not None:
             new.retried = True
 
-    def on_error(self, uuid: str, url: str):
+    def on_error(self, uuid: str, url: str | None):
         session = self.sessions.get(uuid)
         if session is not None and session.url == url:
             self._recover(uuid, session)
@@ -614,7 +615,7 @@ class CastManager(PlaybackManager[Session]):
             case "volume":
                 cast.set_volume(max(0.0, min(1.0, float(value or 0))))
             case "mute":
-                cast.set_volume_muted(not cast.status.volume_muted)
+                cast.set_volume_muted(not (cast.status and cast.status.volume_muted))
             case _:
                 raise ValueError(action)
 

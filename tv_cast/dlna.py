@@ -381,7 +381,7 @@ class DlnaManager(PlaybackManager[Session]):
             return
         if s.stream and not s.stream.alive:
             self._end(device, send_stop=True,
-                      error=live.ended(s.channel))
+                      error=live.ended(s.stream.channel))
             return
         state = self._transport_state(renderer)
         now = time.monotonic()
@@ -484,6 +484,8 @@ class DlnaManager(PlaybackManager[Session]):
                 raise ValueError(action)
 
     def _muted(self, renderer: Renderer) -> bool | None:
+        if not renderer.rc:
+            return None
         try:
             v = _field(soap(renderer.rc, "GetMute", "<Channel>Master</Channel>", RC, 3),
                        "CurrentMute")
@@ -492,6 +494,8 @@ class DlnaManager(PlaybackManager[Session]):
         return None if v is None else v in ("1", "true")
 
     def _volume(self, renderer: Renderer) -> float | None:
+        if not renderer.rc:
+            return None
         try:
             v = _field(soap(renderer.rc, "GetVolume", "<Channel>Master</Channel>", RC, 3),
                        "CurrentVolume")
@@ -512,8 +516,8 @@ class DlnaManager(PlaybackManager[Session]):
             "idle_reason": None,
             "position": s.last_pos if s else 0.0,
             "duration": s.duration if s else 0,
-            "volume": self._volume(renderer) if renderer.rc else None,
-            "muted": self._muted(renderer) if renderer.rc else None,
+            "volume": self._volume(renderer),
+            "muted": self._muted(renderer),
             "session": None if s is None else {
                 "item_id": s.item_id, "title": s.title, "mode": s.mode, "reason": s.reason,
                 "audio_index": s.audio_index, "sub_key": None,

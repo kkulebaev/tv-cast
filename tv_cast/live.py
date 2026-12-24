@@ -113,6 +113,7 @@ class Stream:
                                start_new_session=True)
         mux = subprocess.Popen(hls, stdin=src.stdout, stderr=subprocess.DEVNULL,
                                start_new_session=True)
+        assert src.stdout is not None
         src.stdout.close()
         self._procs = [src, mux]
         if is_vod(self.channel) and cmds is None:
@@ -151,8 +152,9 @@ class Stream:
         finally:
             self._meta = None
         title = meta.get("title") or fallback
-        self._title = f"{meta['author']} · {title}" if meta.get("author") else title
-        return self._title
+        named = f"{meta['author']} · {title}" if meta.get("author") else title
+        self._title = named
+        return named
 
     def segments(self) -> int:
         try:

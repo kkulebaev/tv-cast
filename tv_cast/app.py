@@ -155,13 +155,14 @@ async def play(req: PlayRequest):
     audio, sub = req.audio, req.sub
     if req.like and req.like != req.item and (like := media.get(req.like)):
         audio, sub = await run_in_threadpool(_carry_tracks, like, audio, sub, item)
-    if dlna.is_dlna(req.device):
-        # DLNA carries no subtitle track, so the choice is dropped here.
-        call = (renderers.play, req.device, item, audio, req.start, req.transcode)
-    else:
-        call = (manager.play, req.device, item, audio, sub, req.start, req.transcode)
     try:
-        s = await run_in_threadpool(*call)
+        if dlna.is_dlna(req.device):
+            # DLNA carries no subtitle track, so the choice is dropped here.
+            s = await run_in_threadpool(renderers.play, req.device, item, audio, req.start,
+                                        req.transcode)
+        else:
+            s = await run_in_threadpool(manager.play, req.device, item, audio, sub, req.start,
+                                        req.transcode)
     except KeyError as e:
         raise HTTPException(404, "телевизор не найден") from e
     if s is None:  # another play or a stop came in while this one was being prepared
@@ -274,6 +275,7 @@ async def _pipe(cmd: list[str], request: Request, key: tuple[str, str],
     proc = await asyncio.create_subprocess_exec(
         *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
     )
+    assert proc.stdout is not None and proc.stderr is not None
     err_task = asyncio.create_task(_tail(proc.stderr))
     prev = _streams.get(key)
     if prev is not None and prev.returncode is None:

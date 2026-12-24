@@ -134,16 +134,16 @@ def _folder_shows(items) -> None:
             name = f"{folder.parent.name} · {name}"
         show = hashlib.sha1(str(folder).encode()).hexdigest()[:16]
         files = sorted(files, key=lambda i: _natural(i.path.name))
-        codes = [_episode_code(i.path.stem) for i in files]
+        codes = [c for i in files if (c := _episode_code(i.path.stem)) is not None]
         # A partial or clashing set of codes can't order the folder; name order always can.
-        if None in codes or len(set(codes)) < len(codes):
+        if len(set(codes)) < len(files):
             codes = [(1, n) for n in range(1, len(files) + 1)]
         for i, (season, episode) in zip(files, codes, strict=True):
             i.series, i.season, i.episode, i.show = name, season, episode, show
 
 
 _library: dict[str, Item] = {}
-_probe_cache: dict[tuple[str, float], Probe] = {}
+_probe_cache: dict[tuple[str, float, float], Probe] = {}
 
 
 def scan() -> list[Item]:
