@@ -452,7 +452,10 @@ def ffmpeg_stream_cmd(
         if chosen.codec in {"aac", "mp3"} and chosen.channels <= 2:
             cmd += ["-c:a", "copy"]
         else:
-            cmd += ["-c:a", "aac", "-ac", "2", "-b:a", "192k"]
+            # Some rips drop stretches of audio while the timestamps keep going. MP4 plays AAC
+            # frames back to back, so every gap would pull the sound off the picture for the
+            # rest of the film; async fills the gaps with silence instead.
+            cmd += ["-af", "aresample=async=1", "-c:a", "aac", "-ac", "2", "-b:a", "192k"]
 
     cmd += ["-sn", "-dn"]
     if container == "mpegts":

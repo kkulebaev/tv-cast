@@ -76,6 +76,18 @@ def test_remux_copies_video_and_converts_audio(no_vaapi):
     assert cmd[cmd.index("-c:a") + 1] == "aac"
 
 
+def test_converted_audio_fills_gaps_with_silence(no_vaapi):
+    cmd = media.ffmpeg_stream_cmd(
+        item(), probe(audio=[Track(1, "mp2", default=True)]), "remux", None, 0)
+    assert cmd[cmd.index("-af") + 1] == "aresample=async=1"
+
+
+def test_copied_audio_has_no_filter(no_vaapi):
+    cmd = media.ffmpeg_stream_cmd(item(), probe(), "remux", None, 0)
+    assert cmd[cmd.index("-c:a") + 1] == "copy"
+    assert "-af" not in cmd
+
+
 def test_transcode_seeks_to_the_exact_time(no_vaapi):
     cmd = media.ffmpeg_stream_cmd(item(), probe(), "transcode", None, 12.5)
     assert cmd[cmd.index("-ss") + 1] == "12.500"
