@@ -3,6 +3,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from fastapi.testclient import TestClient
 
 from tv_cast import app, media, posters, progress
@@ -106,3 +107,43 @@ def test_a_film_that_cannot_start_says_why(monkeypatch):
     monkeypatch.setattr(app.manager, "play", play)
     r = TestClient(app.app).post("/api/play", json={"device": "tv", "item": "1"})
     assert (r.status_code, r.json()["detail"]) == (422, "мало места")
+
+
+@pytest.mark.parametrize(("error", "code"), [
+    (KeyError("tv"), 404), (RuntimeError("телевизор не ответил"), 422)])
+def test_tv_errors_reach_the_page_as_messages(monkeypatch, error, code):
+    def fail(*a):
+        raise error
+
+    for name in ("play", "play_live", "control", "status"):
+        monkeypatch.setattr(app.manager, name, fail)
+    monkeypatch.setattr(app, "_item", lambda _id: object())
+    client = TestClient(app.app, raise_server_exceptions=False)
+    answers = [client.post("/api/play", json={"device": "tv", "item": "1"}),
+               client.post("/api/live", json={"device": "tv", "channel": "chan"}),
+               client.post("/api/control", json={"device": "tv", "action": "pause"})]
+    if code == 404:
+        answers.append(client.get("/api/status/tv"))
+    message = "телевизор не найден" if code == 404 else "телевизор не ответил"
+    assert {(r.status_code, r.json()["detail"]) for r in answers} == {(code, message)}
+
+
+def test_unknown_command_is_refused(monkeypatch):
+    monkeypatch.setattr(app.manager, "get", lambda device: SimpleNamespace(media_controller=None))
+    r = TestClient(app.app).post("/api/control", json={"device": "tv", "action": "explode"})
+    assert r.status_code == 400 and "explode" in r.json()["detail"]
+
+
+def test_play_goes_on_without_tracks_when_the_other_episode_is_unreadable(monkeypatch):
+    calls = []
+    monkeypatch.setattr(media, "get", lambda item_id: item_id)
+
+    def broken(_item):
+        raise ValueError("bad file")
+
+    monkeypatch.setattr(media, "probe", broken)
+    monkeypatch.setattr(app.manager, "play",
+                        lambda *a: calls.append(a) or SimpleNamespace(mode="direct", reason=""))
+    r = TestClient(app.app).post("/api/play", json={
+        "device": "tv", "item": "2", "audio": 3, "sub": "e4", "like": "1"})
+    assert r.status_code == 200 and calls[0][2:4] == (None, None)

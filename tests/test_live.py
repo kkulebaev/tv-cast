@@ -1,5 +1,7 @@
+import io
 import sys
 import time
+import urllib.error
 from types import SimpleNamespace
 
 import pytest
@@ -226,3 +228,34 @@ def test_cli_skips_a_tv_that_never_accepts_cast(monkeypatch):
     monkeypatch.setattr(cli, "_api", api)
     cli.twitch(["shroud", "--tv", ""])
     assert sent == [{"device": "2", "channel": "shroud", "quality": "best"}]
+
+
+def test_channel_that_does_not_start_leaves_the_tv_alone(manager, monkeypatch):
+    manager.play_live("tv", "one")
+    first = manager.relays["tv"]
+    made = []
+
+    def offline(self, cancelled):
+        made.append(self)
+        raise RuntimeError("канал офлайн")
+
+    monkeypatch.setattr(FakeStream, "wait_ready", offline)
+    with pytest.raises(RuntimeError, match="офлайн"):
+        manager.play_live("tv", "two")
+    assert made[0].stopped and not first.stopped
+    assert manager.relays["tv"] is first and manager.sessions["tv"].channel == "one"
+
+
+@pytest.mark.parametrize(("error", "message"), [
+    (urllib.error.HTTPError("", 422, "", None, io.BytesIO('{"detail": "канал офлайн"}'.encode())),
+     "канал офлайн"),
+    (urllib.error.HTTPError("", 500, "", None, io.BytesIO(b"oops")), "сервер ответил 500"),
+    (urllib.error.URLError("refused"), "tv-cast не запущен"),
+])
+def test_cli_explains_a_failed_request(monkeypatch, error, message):
+    def fail(*a, **kw):
+        raise error
+
+    monkeypatch.setattr(cli.urllib.request, "urlopen", fail)
+    with pytest.raises(SystemExit, match=message):
+        cli._api("/api/live", {})

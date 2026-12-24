@@ -649,3 +649,130 @@ def test_ending_and_leaving_for_another_app_stop_ffmpeg(film):
     m.sessions["tv"].started_at -= 60
     m.check_taken("tv")
     assert relay.stopped and m.relays == {} and m.sessions == {}
+
+
+def one_round(m):
+    """Runs the tracker thread's loop once, without its 10 s wait."""
+    rounds = iter([False, True])
+    m._stopping = SimpleNamespace(wait=lambda t: next(rounds), is_set=lambda: False)
+    m._track()
+
+
+def test_tracker_saves_positions_with_no_page_open():
+    m, _ = manager_with_session()
+    m.sessions["tv"].duration = 7200.0
+    m._casts["tv"] = playing_cast("http://pc/stream/1.mp4?start=0", t=900.0)
+    m._casts["tv"].app_id = cast.APP_MEDIA_RECEIVER
+    one_round(m)
+    assert progress.Progress(progress.store.path).get("1")["pos"] == 900.0
+
+
+def test_tracker_keeps_a_film_whose_ffmpeg_is_done(film):
+    m, tv, (relay,), _ = film
+    m._casts["tv"] = tv
+    assert not relay.alive  # everything is written; the TV still has it to watch
+    one_round(m)
+    assert m.relays["tv"] is relay and not relay.stopped
+
+
+def test_refused_load_is_shown_in_the_player():
+    m, listener = manager_with_session()
+    listener.load_media_failed(1, 104)
+    m.get = lambda uuid: fake_cast(cast.APP_MEDIA_RECEIVER)
+    assert "код 104" in m.status("tv")["session"]["error"]
+
+
+def test_giving_up_on_a_lost_tv_is_shown_and_can_be_retried(watching, monkeypatch):
+    m, _, s, tv = watching
+    monkeypatch.setattr(cast, "RECONNECT_LIMIT", 0)
+    tv.socket_client.is_connected = False
+    m.on_error("tv", s.url)
+    for _ in range(100):
+        if s.error:
+            break
+        time.sleep(0.02)
+    assert "продолжить не удалось" in s.error and not s.recovering
+    assert m.calls == []
+
+
+def test_direct_file_is_cast_with_position_and_subtitles(series):
+    m, _ = series
+    tv = receiver()
+    options = []
+    tv.media_controller.play_media = lambda url, ctype, **kw: options.append((url, ctype, kw))
+    m.get = lambda uuid: tv
+    m.play = m.real_play
+    s = m.play("tv", media.get("1"), None, "e4", 600.0)
+    ((url, ctype, kw),) = options
+    assert url.endswith("/media/1.mkv") and ctype == "video/mp4"
+    assert (kw["current_time"], s.offset, s.last_pos) == (600.0, 0.0, 600.0)
+    # The TV's clock is the film's own, so the subtitles stay where they are.
+    assert kw["subtitles"].endswith("/subs/1/e4.vtt?start=0.000")
+    assert kw["subtitles_lang"] == "en" and m.relays == {}
+
+
+def test_subtitles_of_a_stream_are_counted_from_its_start(film):
+    m, _, _, options = film
+    m.play("tv", media.get("1"), 2, "e4", 1200.0)
+    assert options[-1][1]["subtitles"].endswith("/subs/1/e4.vtt?start=1200.000")
+
+
+def test_a_stop_while_the_film_is_prepared_wins(film, monkeypatch):
+    m, tv, made, _ = film
+    before = m.sessions["tv"]
+
+    def stopped_meanwhile(self, cancelled):
+        m._bump("tv")
+        return not cancelled()
+
+    monkeypatch.setattr(hls.Film, "wait_ready", stopped_meanwhile)
+    assert m.play("tv", media.get("1"), 2, None, 1200.0) is None
+    assert made[1].stopped and m.sessions["tv"] is before and len(tv.loads) == 1
+
+
+@pytest.mark.parametrize(("asked", "sent"), [(0.4, 0.4), (7, 1.0), (-1, 0.0)])
+def test_volume_is_kept_in_range(asked, sent):
+    m = cast.CastManager()
+    got = []
+    m.get = lambda uuid: SimpleNamespace(media_controller=None, set_volume=got.append)
+    m.control("tv", "volume", asked)
+    assert got == [sent]
+
+
+def test_mute_toggles():
+    m = cast.CastManager()
+    got = []
+    tv = SimpleNamespace(media_controller=None, set_volume_muted=got.append,
+                         status=SimpleNamespace(volume_muted=True))
+    m.get = lambda uuid: tv
+    m.control("tv", "mute")
+    tv.status.volume_muted = False
+    m.control("tv", "mute")
+    assert got == [False, True]
+
+
+def test_server_shutdown_saves_and_cleans_up(film):
+    m, tv, (relay,), _ = film
+    m._casts["tv"] = tv
+    tv.disconnect = lambda timeout: tv.loads.append("disconnect")
+    tv.media_controller.status.content_id = m.sessions["tv"].url
+    tv.media_controller.status.adjusted_current_time = 120.0
+    m.queue_next("tv", m.sessions["tv"], m._generation("tv"), delay=30)
+    timer = m.pending["tv"].timer
+    m.stop()
+    assert progress.Progress(progress.store.path).get("1")["pos"] == 720.0
+    assert relay.stopped and tv.loads[-1] == "disconnect"
+    timer.join(1)
+    assert m.pending == {} and not timer.is_alive()
+
+
+def test_lan_address_skips_a_tv_with_no_route(monkeypatch):
+    monkeypatch.setattr(cast, "settings", replace(cast.settings, known_hosts=["10.0.0.9"]))
+
+    def route(host):
+        if host == "10.0.0.9":
+            raise OSError("unreachable")
+        return "192.168.0.5"
+
+    monkeypatch.setattr(cast, "local_ip_for", route)
+    assert cast.lan_ip() == "192.168.0.5"
