@@ -175,3 +175,10 @@ def test_reopened_stream_is_refused_before_ffmpeg_starts(monkeypatch):
     assert r.status_code == 503
     # Has to match the tail of the URL the TV was given, query included.
     assert asked == ["/stream/abc.mp4?mode=remux&start=12.500&audio=1"]
+
+
+def test_a_superseded_play_is_not_an_error(monkeypatch):
+    monkeypatch.setattr(app, "_item", lambda _id: object())
+    monkeypatch.setattr(app.manager, "play", lambda *a: None)
+    r = TestClient(app.app).post("/api/play", json={"device": "tv", "item": "1"})
+    assert r.status_code == 200 and r.json() == {"started": False}

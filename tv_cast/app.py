@@ -164,7 +164,9 @@ async def play(req: PlayRequest):
         s = await run_in_threadpool(*call)
     except KeyError as e:
         raise HTTPException(404, "телевизор не найден") from e
-    return {"mode": s.mode, "reason": s.reason}
+    if s is None:  # another play or a stop came in while this one was being prepared
+        return {"started": False}
+    return {"started": True, "mode": s.mode, "reason": s.reason}
 
 
 class LiveRequest(BaseModel):
