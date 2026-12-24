@@ -416,14 +416,15 @@ def _fmp4(p: Probe, mode: Mode) -> bool:
 def ffmpeg_hls_cmd(item: Item, p: Probe, mode: Mode, audio_index: int | None,
                    start: float) -> list[str]:
     """Writes into the current directory, so that no path ends up in a playlist."""
+    if mode == "transcode" and p.color_transfer in HDR_TRANSFERS and not gpu_tonemap():
+        # On the CPU a 4K film falls behind playback and stutters all the way through.
+        raise RuntimeError("для перекодирования HDR нужен рабочий Vulkan-драйвер: "
+                           "процессор не успевает за воспроизведением")
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin"]
     vaapi = mode == "transcode" and Path(settings.vaapi_device).exists()
     if vaapi:
         cmd += ["-init_hw_device", f"vaapi=va:{settings.vaapi_device}", "-filter_hw_device", "va"]
-        # The zscale fallback is software-only and can't take VAAPI frames.
-        if p.color_transfer not in HDR_TRANSFERS or gpu_tonemap():
-            cmd += ["-hwaccel", "vaapi", "-hwaccel_device", "va",
-                    "-hwaccel_output_format", "vaapi"]
+        cmd += ["-hwaccel", "vaapi", "-hwaccel_device", "va", "-hwaccel_output_format", "vaapi"]
     # Ahead of the TV, so it can seek and sit out a slow spot, but not at full speed: a film
     # given up after a minute shouldn't cost the disk all of its gigabytes.
     cmd += ["-readrate", "4", "-readrate_initial_burst", "120"]

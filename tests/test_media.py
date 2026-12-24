@@ -116,13 +116,13 @@ def test_transcode_hdr_uses_libplacebo_on_gpu(vaapi, monkeypatch):
     assert cmd[cmd.index("-color_trc") + 1] == "bt709"
 
 
-def test_transcode_hdr_without_vulkan_tonemaps_on_cpu(vaapi, monkeypatch):
+def test_transcode_hdr_without_vulkan_is_refused(vaapi, monkeypatch):
     monkeypatch.setattr(media, "gpu_tonemap", lambda: False)
-    hlg = probe(color_transfer="arib-std-b67")
-    cmd = media.ffmpeg_hls_cmd(item(), hlg, "transcode", None, 0)
-    # zscale can't take VAAPI frames, so decoding has to stay in software.
-    assert "-hwaccel" not in cmd
-    assert "tonemap=tonemap=hable" in vf(cmd)
+    with pytest.raises(RuntimeError, match="Vulkan"):
+        media.ffmpeg_hls_cmd(item(), probe(color_transfer="arib-std-b67"), "transcode", None, 0)
+    # Copied as it is, HDR needs no tonemapping.
+    assert media.ffmpeg_hls_cmd(
+        item(), probe(video_codec="hevc", color_transfer="smpte2084"), "remux", None, 0)
 
 
 def test_segments_are_ts_for_h264_and_mp4_for_the_rest(no_vaapi):
