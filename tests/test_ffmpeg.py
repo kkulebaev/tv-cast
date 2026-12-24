@@ -97,7 +97,9 @@ def lengths(entry: Path) -> list[float]:
 
 
 def frame(path: Path, at: float = 0.0) -> str:
-    return ffmpeg("-ss", at, "-i", path, "-map", "0:v:0", "-frames:v", "1", "-f", "md5", "-")
+    # Not "-ss 0": ffmpeg 6.1 jumps to a later keyframe of an HLS playlist on that.
+    seek = ["-ss", at] if at else []
+    return ffmpeg(*seek, "-i", path, "-map", "0:v:0", "-frames:v", "1", "-f", "md5", "-")
 
 
 def test_remuxed_film_starts_at_the_keyframe_before(films, cast_to):
@@ -146,7 +148,11 @@ def test_long_film_starts_before_it_is_fully_written(tmp_path):
         relay.start()
         assert relay.wait_ready()
         assert relay.alive and hls.ENDLIST not in (relay.text(hls.PLAYLIST) or "")
-        assert relay.covers(30) and not relay.covers(190)
+        deadline = time.monotonic() + 10
+        while not relay.covers(30):
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        assert relay.alive and not relay.covers(190)
     finally:
         relay.stop()
     assert not relay.dir.exists()
@@ -169,13 +175,20 @@ def test_item_page_describes_the_tracks(films):
         ("e3", "rus", True)]
 
 
+def cues(vtt: str) -> list[tuple[float, float, str]]:
+    found = re.findall(r"(?:\d+:)?(\d+):([\d.]+) --> (?:\d+:)?(\d+):([\d.]+)\n(\w+)", vtt)
+    return [(int(m1) * 60 + float(s1), int(m2) * 60 + float(s2), text)
+            for m1, s1, m2, s2, text in found]
+
+
 def test_subtitles_are_moved_to_where_the_film_starts(films):
     client = TestClient(app.app)
     whole = client.get("/subs/film/e3.vtt")
     assert whole.headers["content-type"].startswith("text/vtt")
-    assert "early" in whole.text and "00:10.000 --> 00:12.000" in whole.text
-    moved = client.get("/subs/film/e3.vtt?start=6").text
-    assert "early" not in moved and "00:00:04.000 --> 00:00:06.000\nlate" in moved
+    assert [text for *_, text in cues(whole.text)] == ["early", "late"]
+    ((begin, end, text),) = cues(client.get("/subs/film/e3.vtt?start=6").text)
+    # ffmpeg 6.1 adds the encoder delay of the generated audio, 23 ms.
+    assert (begin, end) == pytest.approx((4, 6), abs=0.05) and text == "late"
     assert client.get("/subs/film/e9.vtt").status_code == 422  # no such stream
     assert client.get("/subs/film/zzz.vtt").status_code == 404
 
