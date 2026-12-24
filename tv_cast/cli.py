@@ -62,7 +62,8 @@ def twitch(argv: list[str]):
         devices = _api("/api/devices")
         if not devices:
             time.sleep(1)
-    tv = pick_device(devices, args.tv)
+    # Some TVs announce Cast but never accept the connection; one of those is no choice.
+    tv = pick_device([d for d in devices if d["connected"]] or devices, args.tv)
     print(f"{live.describe(channel, args.quality, live.start_offset(args.channel))} "
           f"→ {tv['name']}, жду поток…", flush=True)
     # The link as given: the server reads the recording's ?t= from it.

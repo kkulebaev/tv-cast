@@ -106,17 +106,6 @@ def test_remux_tags_hevc_as_hvc1(no_vaapi):
     assert "-ss" not in cmd
 
 
-def test_dlna_gets_mpeg_ts(no_vaapi):
-    cmd = media.ffmpeg_stream_cmd(item(), probe(video_codec="hevc"), "remux", None, 0, "mpegts")
-    assert cmd[-3:] == ["-f", "mpegts", "pipe:1"]
-    assert "hvc1" not in cmd
-
-
-def test_dlna_plan_never_hands_the_file_over():
-    assert media.dlna_plan(probe(), None)[0] == "remux"
-    assert media.dlna_plan(probe(video_codec="mpeg4"), None)[0] == "transcode"
-
-
 def test_transcode_sdr_decodes_on_gpu_with_software_fallback(vaapi):
     cmd = media.ffmpeg_stream_cmd(item(), probe(), "transcode", None, 0)
     assert cmd.index("-hwaccel") < cmd.index("-i")

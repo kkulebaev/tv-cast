@@ -401,19 +401,8 @@ def _transcode_video(p: Probe, vaapi: bool) -> list[str]:
     return out
 
 
-def dlna_plan(p: Probe, audio_index: int | None,
-              force_transcode: bool = False) -> tuple[Mode, str]:
-    """A DLNA TV always gets the film through ffmpeg: SaluteTV drops a file it reads itself
-    (MKV and MP4 alike) a few seconds in, while the same tracks piped as MPEG-TS play on."""
-    mode, reason = plan(p, audio_index, force_transcode)
-    if mode == "direct":
-        return "remux", "DLNA → видео и звук без перекодирования"
-    return mode, reason
-
-
 def ffmpeg_stream_cmd(
     item: Item, p: Probe, mode: Mode, audio_index: int | None, start: float,
-    container: str = "mp4",
 ) -> list[str]:
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin"]
     vaapi = mode == "transcode" and Path(settings.vaapi_device).exists()
@@ -444,7 +433,7 @@ def ffmpeg_stream_cmd(
         cmd += _transcode_video(p, vaapi)
     else:
         cmd += ["-c:v", "copy"]
-        if p.video_codec == "hevc" and container == "mp4":
+        if p.video_codec == "hevc":
             # Without the hvc1 tag Chromium-based receivers refuse HEVC in MP4.
             cmd += ["-tag:v", "hvc1"]
 
@@ -458,15 +447,11 @@ def ffmpeg_stream_cmd(
             cmd += ["-af", "aresample=async=1", "-c:a", "aac", "-ac", "2", "-b:a", "192k"]
 
     cmd += ["-sn", "-dn"]
-    if container == "mpegts":
-        cmd += ["-f", "mpegts", "pipe:1"]
-    else:
-        # Fragmented MP4 can be written to a pipe; a regular MP4 needs a seekable output.
-        # A fragment holds its video first and the audio after it. Cut at keyframes, a 4K film
-        # puts the first audio megabytes in, past what the receiver probes, and plays silent.
-        cmd += ["-f", "mp4", "-movflags", "empty_moov+default_base_moof",
-                "-frag_duration", "200000", "pipe:1"]
-    return cmd
+    # Fragmented MP4 can be written to a pipe; a regular MP4 needs a seekable output.
+    # A fragment holds its video first and the audio after it. Cut at keyframes, a 4K film
+    # puts the first audio megabytes in, past what the receiver probes, and plays silent.
+    return cmd + ["-f", "mp4", "-movflags", "empty_moov+default_base_moof",
+                  "-frag_duration", "200000", "pipe:1"]
 
 
 def keyframe_before(item: Item, t: float) -> float:

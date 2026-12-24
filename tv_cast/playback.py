@@ -1,4 +1,4 @@
-"""What every kind of TV shares: whose turn it is to start something, and autoplay."""
+"""Whose turn it is to start something on a TV, and autoplay."""
 import logging
 import threading
 import time

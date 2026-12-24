@@ -254,8 +254,7 @@ def test_live_ignores_seek(manager):
 
 def test_api_starts_a_recording_at_its_link_offset(monkeypatch):
     calls = []
-    monkeypatch.setattr(app, "_target", lambda device: SimpleNamespace(
-        play_live=lambda *a: calls.append(a) or object()))
+    monkeypatch.setattr(app.manager, "play_live", lambda *a: calls.append(a) or object())
     r = TestClient(app.app).post("/api/live", json={
         "device": "tv", "channel": "https://www.twitch.tv/videos/2960360634?t=1h2m3s"})
     assert r.json() == {"channel": "videos/2960360634", "started": True}
@@ -294,3 +293,18 @@ def test_cli_picks_the_tv_by_name_model_or_ip(wanted, picked):
 def test_cli_refuses_to_guess_between_tvs(wanted):
     with pytest.raises(SystemExit):
         cli.pick_device(DEVICES, wanted)
+
+
+def test_cli_skips_a_tv_that_never_accepts_cast(monkeypatch):
+    sent = []
+    found = [{**DEVICES[0], "connected": False}, {**DEVICES[1], "connected": True}]
+
+    def api(path, body=None, timeout=10):
+        if body is None:
+            return found
+        sent.append(body)
+        return {"started": True}
+
+    monkeypatch.setattr(cli, "_api", api)
+    cli.twitch(["shroud", "--tv", ""])
+    assert sent == [{"device": "2", "channel": "shroud", "quality": "best"}]
